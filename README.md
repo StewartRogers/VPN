@@ -258,7 +258,7 @@ your home IP and stops with "Home IP not captured". Run `./setup_venv.sh`.
 ./.venv/bin/python -m pytest -q
 ```
 
-349 tests covering the monitor loop, the kill-switch state machine, leak
+354 tests covering the monitor loop, the kill-switch state machine, leak
 detection, the SSRF guard on `.ovpn` downloads, and the torrent start gate. CI
 runs `flake8 --select=E9,F`, pytest and `pip-audit` (a known-CVE check of
 `webapp/requirements.txt`) on every push and PR to `master`.

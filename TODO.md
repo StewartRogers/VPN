@@ -60,23 +60,11 @@ implemented* is described in `ENHANCEMENTS.md`, not here.
 
 A five-agent accuracy review of every `.md` file against the code. The doc
 errors were fixed on master the same day; these are the code problems it
-surfaced, for a branch.
+surfaced that are still open. The proxy and Stop VPN fixes are under
+"Resolved".
 
 **Leak checks and ordering**
 
-- **The web leak check honours `HTTPS_PROXY`.** `detect_external_ip()`
-  (`webapp/monitor.py:240`) calls `requests.get(url, timeout=3)` with no
-  `proxies=` override, so a proxy variable in the environment that starts
-  `start_web.sh` makes the monitor and `torrent_start_blocked()` compare the
-  proxy's exit IP. `vpn_active.py:152` was fixed 2026-09-23; the web path never
-  was. The local WebUI `requests.Session` (`monitor.py:200`, used by
-  `apply_tunnel_bind()` and `torrent_cleanup.py`) does not disable proxies
-  either — set `trust_env = False` there.
-- **`/api/vpn/stop` is accepted mid-start.** `_ordering_violation("vpn_stop")`
-  (`webapp/app.py:202`) has no `vpn_starting` check, so a stale tab or `curl`
-  races the retry loop, which re-applies the kill switch and relaunches
-  OpenVPN behind it — the hazard the 409 on `/api/stop-all` exists to prevent.
-  Only the disabled button stands in the way.
 - **`VPN_CLIENT_HOME` splits the CLI from its kill switch.** Only
   `startvpn.sh:32` reads it; `ufw_killswitch.sh:33` and the web app hardcode
   `/etc/openvpn/client/`. Changed, OpenVPN dials one `.ovpn` while the
@@ -313,9 +301,9 @@ CVEs no longer held. Fixed by raising floors in `webapp/requirements.txt`:
 - urllib3 2.7.0 → 2.8.0 (GHSA-vxq7-64xx-v4gw, GHSA-gh4c-6fx4-qh6g,
   GHSA-8988-9cw3-xx77). The first two are reachable through the streamed
   `.ovpn` fetch; the proxy one is not reachable *there*, since that fetch
-  disables proxies. (Corrected 2026-12-04: not every call does —
-  `detect_external_ip()` and the local WebUI session honour proxy variables;
-  see the 2026-12-04 section.)
+  disables proxies and follows redirects itself. (Corrected 2026-12-04: the
+  other calls did honour proxy variables until that day's fix — see
+  "Resolved".)
   2.8.0 needs Python 3.10, which is why the project minimum moved from 3.9
   (end-of-life) to 3.10 and CI from 3.9 to 3.13.
 - Werkzeug 3.1.8 → 3.1.9 (GHSA-g6x2-hccm-hh4m). Windows-only; taken for free.
@@ -440,8 +428,6 @@ Still differing:
   `apply_tunnel_bind()`/`verify_tunnel_bind()` do on the web path — an older
   client or a downgrade would go unnoticed (on 4.2.5 the kill switch was the
   sole layer).
-- The web leak check honours `HTTPS_PROXY`; `vpn_active.py` does not (see the
-  2026-12-04 section).
 
 ---
 
@@ -461,6 +447,20 @@ Still differing:
 ## Resolved
 
 Kept for context on why the code looks the way it does.
+
+### From the 2026-12-04 docs review (fixed on master the same day)
+
+- **The leak checks could measure a proxy's exit IP.** The web monitor's
+  `detect_external_ip()` and the local WebUI session used plain `requests`,
+  which honours `HTTP(S)_PROXY`. `vpn_active.py` had `proxies=None` since
+  2026-09-23, which turned out to cover only the first request: on a
+  redirect, `requests` re-reads the environment and goes through the proxy
+  (shown with local servers, requests 2.34.2). All three now use a session
+  with `trust_env = False`; `TestDirectSession` keeps the redirect case
+  covered. Only mattered if a proxy variable was set where the scripts start.
+- **`/api/vpn/stop` was accepted mid-start**, racing the retry loop the way
+  Stop All used to. It now returns 409 while `vpn_starting`, like the other
+  routes; the disabled button was the only guard.
 
 ### OpenVPN launch hardening (2026-11-18, passed on hardware the same night)
 
@@ -534,8 +534,8 @@ Kept for context on why the code looks the way it does.
   file's folder and cleanup skipped it. The release folder is now recorded at
   rename time and cleaned. Found on hardware, 2026-09-23.
 - **`vpn_active.py` honoured `HTTPS_PROXY`**, so the leak check could measure a
-  proxy's exit IP. (CLI only: the web monitor's `detect_external_ip()` never got
-  the fix — reopened in the 2026-12-04 section.) The earlier
+  proxy's exit IP. (Only partly: `proxies=None` misses redirects, and the web
+  monitor never got it — both fixed 2026-12-04, see above.) The earlier
   `raise_for_status`/IPv4 fixes also gained the regression tests they lacked.
 - **Config values with a trailing `# comment`** were read with the comment
   included (the README's own example produced a junk save path). Readers now

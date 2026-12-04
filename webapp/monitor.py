@@ -182,6 +182,21 @@ def qbt_webui_port():
         return 8080
 
 
+def direct_session():
+    """Return a requests.Session that ignores HTTP(S)_PROXY / ALL_PROXY.
+
+    Every leak check must measure this box's own exit IP; through a proxy it
+    measures the proxy's, and the check passes while traffic is on the ISP
+    link. proxies={"http": None, "https": None} is not enough: it covers the
+    first request only, and on a redirect requests re-reads the environment
+    and sends the follow-up through the proxy (checked against requests
+    2.34.2). trust_env=False covers both.
+    """
+    s = requests.Session()
+    s.trust_env = False
+    return s
+
+
 def qbt_api(port=None):
     """Return (requests.Session, base_url) authenticated to the local WebUI.
 
@@ -197,7 +212,9 @@ def qbt_api(port=None):
     if port is None:
         port = qbt_webui_port()
     base = f"http://127.0.0.1:{port}"
-    s = requests.Session()
+    # Localhost only, but an exported HTTP_PROXY with no NO_PROXY would send
+    # even this through the proxy.
+    s = direct_session()
     try:
         r = s.get(f"{base}/api/v2/app/preferences", timeout=5)
         if r.status_code == 200:
@@ -235,9 +252,10 @@ def detect_external_ip():
         ("https://ipv4.icanhazip.com", lambda r: r.text.strip()),
         ("https://httpbin.org/ip", lambda r: r.json().get("origin", "").split(",")[0].strip()),
     ]
+    session = direct_session()
     for url, extract in services:
         try:
-            r = requests.get(url, timeout=3)
+            r = session.get(url, timeout=3)
             # Without this, an HTTP error body is returned as "the external IP".
             # icanhazip is a plain-text endpoint, so a 502 HTML page would be
             # handed back as a string that never equals home_ip — and the leak

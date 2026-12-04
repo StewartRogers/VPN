@@ -36,7 +36,7 @@ difference is a bug you just found.
 
 .venv/bin/python vpn_active.py <home_ip>   # one-shot; exit 0 = secure, 1 = leak, 2 = error
 .venv/bin/python qbt_config.py    # apply the qBittorrent settings by hand
-.venv/bin/python -m pytest -q     # 349 tests
+.venv/bin/python -m pytest -q     # 354 tests
 .venv/bin/pip-audit               # known-CVE scan of the venv (CI audits requirements.txt)
 ```
 
@@ -571,13 +571,12 @@ enforced in two places, and both are required:
   `/api/vpn/stop`, `/api/stop` and `/api/reconnect`. `/api/configure` runs the
   `configure` check — `monitor_stop`'s qBittorrent rule, because it replaces
   (and so stops) the monitor, plus a start-in-progress rule.
-- **While a VPN start is in progress** (`vpn_starting`), `/api/stop-all`,
-  `/api/reconnect`, `/api/configure` and both `.ovpn` download/upload routes
-  return 409. The retry loop would otherwise re-apply the kill switch and
-  relaunch OpenVPN behind a Stop All, or race a config install that deletes
-  the old `.ovpn` first. Cancel & Reset is the way out of that state.
-  `/api/vpn/stop` is **not** on that list yet: the button is disabled while
-  starting, but the server accepts the request — an open gap (`TODO.md`).
+- **While a VPN start is in progress** (`vpn_starting`), `/api/vpn/stop`,
+  `/api/stop-all`, `/api/reconnect`, `/api/configure` and both `.ovpn`
+  download/upload routes return 409. The retry loop would otherwise re-apply
+  the kill switch and relaunch OpenVPN behind a Stop VPN or Stop All, or race a
+  config install that deletes the old `.ovpn` first. Cancel & Reset is the way
+  out of that state.
 
 Start VPN is refused while qBittorrent is running, not only while OpenVPN is.
 It reapplies the kill switch, and see invariant 2 for why that must never
@@ -780,6 +779,16 @@ app user can read — the user chose that over an allowlist. It is still behind
   default only. The drop is delayed until after `PUSH_REPLY` (`UID set to
   nobody` follows the push in the log); that is OpenVPN's normal behaviour for
   a pulling client.
+- **Every external-IP lookup and every local WebUI call ignores proxy
+  variables** via `trust_env = False` — `direct_session()` in
+  `webapp/monitor.py`, the same two lines in `vpn_active.py`. Not
+  `proxies={"http": None, "https": None}`: that covers the first request only,
+  and on a redirect `requests` re-reads `HTTP(S)_PROXY` and sends the follow-up
+  through the proxy (tested against 2.34.2; `TestDirectSession` proves it with
+  local servers). Through a proxy the leak check measures the proxy's exit IP
+  and passes while traffic is on the ISP link. The `.ovpn` fetch keeps
+  `proxies=None` safely because it follows redirects itself
+  (`allow_redirects=False`).
 - Leak detection in both paths rests on `external_ip != home_ip`. If the ISP
   rotates the home address mid-session, neither monitor notices a later drop.
   Fixing that properly means asserting the exit IP *matches the VPN server*, a

@@ -53,6 +53,11 @@ class TestStopOrdering:
     def test_vpn_stop_allowed_once_the_layers_above_are_down(self):
         assert _violation("vpn_stop", vpn=True) is None
 
+    def test_vpn_stop_refused_while_still_starting(self):
+        """The retry loop's next attempt would re-apply the kill switch and
+        relaunch OpenVPN behind the stop; Cancel & Reset is the way out."""
+        assert "Cancel & Reset" in _violation("vpn_stop", starting=True)
+
     def test_monitor_stop_refused_while_qbittorrent_runs(self):
         assert _violation("monitor_stop", vpn=True, monitor_running=True, qbt=True) is not None
 
@@ -84,6 +89,15 @@ class TestEndpointsReturn409:
             r = client.post("/api/vpn/stop")
         assert r.status_code == 409
         assert "qBittorrent" in r.get_json()["error"]
+
+    def test_vpn_stop_returns_409_while_starting(self, client):
+        m = _monitor(starting=True)
+        with patch.object(webapp, "monitor", m), \
+             patch.object(webapp, "_auth", return_value=None), \
+             patch.object(webapp, "_require_monitor", return_value=None):
+            r = client.post("/api/vpn/stop")
+        assert r.status_code == 409
+        m.stop_vpn_bg.assert_not_called()
 
     def test_configure_returns_409_while_qbittorrent_runs(self, client):
         """Configure replaces (and stops) the monitor — never under a live client."""

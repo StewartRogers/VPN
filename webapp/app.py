@@ -200,6 +200,11 @@ def _ordering_violation(step):
         if monitor.is_qbittorrent_running():
             return "Stop qBittorrent before starting the VPN"
     elif step == "vpn_stop":
+        # Same race as stop_all below: the retry loop's next attempt would
+        # re-apply the kill switch and relaunch OpenVPN behind the stop. The
+        # button is disabled while starting, but a stale tab or curl is not.
+        if monitor.status.get("vpn_starting"):
+            return "VPN is still starting — use Cancel & Reset instead"
         if monitor.is_qbittorrent_running():
             return "Stop qBittorrent before stopping the VPN"
         if monitor.status.get("running"):

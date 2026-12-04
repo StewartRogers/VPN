@@ -164,18 +164,85 @@ class TestDetectExternalIp:
     def test_returns_ip_on_success(self):
         resp = MagicMock()
         resp.json.return_value = {"ip": "5.6.7.8"}
-        with patch("requests.get", return_value=resp):
+        with patch("requests.Session.get", return_value=resp):
             assert mon.detect_external_ip() == "5.6.7.8"
 
     def test_falls_back_to_next_service_on_exception(self):
         good = MagicMock()
         good.text = "9.10.11.12\n"
-        with patch("requests.get", side_effect=[Exception("timeout"), good]):
+        with patch("requests.Session.get", side_effect=[Exception("timeout"), good]):
             assert mon.detect_external_ip() == "9.10.11.12"
 
     def test_returns_none_when_all_fail(self):
-        with patch("requests.get", side_effect=Exception("timeout")):
+        with patch("requests.Session.get", side_effect=Exception("timeout")):
             assert mon.detect_external_ip() is None
+
+    def test_ignores_proxy_environment(self):
+        """A proxy in the environment would make the leak check measure the
+        proxy's exit IP and pass while traffic is on the ISP link."""
+        resp = MagicMock()
+        resp.json.return_value = {"ip": "5.6.7.8"}
+        with patch("requests.Session.get", autospec=True, return_value=resp) as get:
+            mon.detect_external_ip()
+        assert get.call_args.args[0].trust_env is False
+
+    def test_qbt_api_ignores_proxy_environment(self):
+        resp = MagicMock(status_code=200)
+        with patch("requests.Session.get", autospec=True, return_value=resp) as get:
+            s, _ = mon.qbt_api(port=8080)
+        assert s is not None
+        assert get.call_args.args[0].trust_env is False
+
+
+class TestDirectSession:
+    def test_proxy_not_used_even_after_a_redirect(self, monkeypatch):
+        """proxies={"http": None, "https": None} covers the first request
+        only: requests re-reads HTTP_PROXY when it follows a redirect. Proven
+        against local servers — the proxy must never see a request."""
+        import http.server
+        import threading
+
+        seen = {"proxy": 0}
+
+        class Proxy(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                seen["proxy"] += 1
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"via-proxy")
+
+            def log_message(self, *a):
+                pass
+
+        class Target(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/start":
+                    self.send_response(302)
+                    self.send_header("Location", f"http://localhost:{target.server_port}/end")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b"direct")
+
+            def log_message(self, *a):
+                pass
+
+        proxy = http.server.HTTPServer(("127.0.0.1", 0), Proxy)
+        target = http.server.HTTPServer(("127.0.0.1", 0), Target)
+        for srv in (proxy, target):
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            for var in ("NO_PROXY", "no_proxy"):
+                monkeypatch.delenv(var, raising=False)
+            monkeypatch.setenv("HTTP_PROXY", f"http://127.0.0.1:{proxy.server_port}")
+            r = mon.direct_session().get(
+                f"http://localhost:{target.server_port}/start", timeout=3)
+            assert r.text == "direct"
+            assert seen["proxy"] == 0
+        finally:
+            proxy.shutdown()
+            target.shutdown()
 
 
 # ------------------------------------------------------------------ kill switch behaviour

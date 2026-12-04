@@ -143,13 +143,15 @@ def get_external_ip():
         ("https://api64.ipify.org?format=json", "ip"),
         ("https://httpbin.org/ip", "origin"),
     ]
+    # trust_env=False: an exported HTTP(S)_PROXY would make this measure the
+    # proxy's exit IP rather than this box's, and the leak check would pass
+    # while traffic was on the ISP link. proxies={"http": None, ...} was used
+    # until 2026-12-04, but requests re-reads the environment on a redirect.
+    session = requests.Session()
+    session.trust_env = False
     for url, key in services:
         try:
-            # proxies=None: an exported HTTP(S)_PROXY would make this measure
-            # the proxy's exit IP rather than this box's, and the leak check
-            # would pass while traffic was on the ISP link.
-            response = requests.get(url, timeout=3,
-                                    proxies={"http": None, "https": None})
+            response = session.get(url, timeout=3)
             response.raise_for_status()
             ip = response.json().get(key, "").split(",")[0].strip()
             if not ip:
