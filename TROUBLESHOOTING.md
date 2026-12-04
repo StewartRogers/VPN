@@ -1,9 +1,10 @@
 # Troubleshooting Guide
 
 The firewall is **UFW exclusively**. If you find yourself reaching for
-`iptables` here, you are in the wrong place — UFW keeps its rules in the
-`ufw-user-output` chain, so `iptables -L OUTPUT` shows nothing useful and
-flushing it breaks UFW without disabling it.
+`iptables` here, you are in the wrong place — UFW keeps its rules in its own
+`ufw-user-output` chain, so the kernel's plain `OUTPUT` chain shows nothing
+useful, and flushing it breaks UFW without disabling it. Use
+`sudo ufw status verbose`.
 
 ## Emergency recovery
 
@@ -14,21 +15,30 @@ Kill switch on, no internet, web app unreachable:
 ./remove_killswitch.sh --disable   # last resort: disable UFW entirely
 ```
 
-It stops the torrent client first, restores the base firewall state, then
-restores DNS and IPv6. If even that fails:
+It stops the torrent client first and waits until it has actually exited,
+restores the base firewall state, then restores DNS and IPv6. It does not stop
+OpenVPN; run `./stopvpn.sh --shutdown-only` or `bash stop_web.sh` for that. If
+even that fails, do the same steps by hand, **in this order, waiting at each
+`while` line until it returns** — opening the firewall while qBittorrent is
+still running hands it your ISP connection, and it can take up to 30s to save
+its settings and exit:
 
 ```bash
 sudo pkill -x qbittorrent-nox
+while pgrep -x qbittorrent-nox; do sleep 1; done   # prints PIDs until it exits
+sudo pkill -x checkip.sh                           # CLI monitor, if running
 sudo pkill -x openvpn
-sudo pkill -f checkip.sh
+while pgrep -x openvpn; do sleep 1; done
 sudo ufw --force disable
 sudo chattr -i /etc/resolv.conf
-sudo cp ~/.vpn_backups/resolv.conf.backup /etc/resolv.conf   # if it exists
+sudo mv ~/.vpn_backups/resolv.conf.backup /etc/resolv.conf   # if it exists
 sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0
 sudo sysctl -w net.ipv6.conf.default.disable_ipv6=0
 ```
 
-Re-enable the firewall afterwards with `sudo bash ufw_base.sh`.
+Use `mv`, not `cp`, for the DNS backup: a leftover backup makes the web app's
+next start believe DNS protection is already applied and skip it. Re-enable
+the firewall afterwards with `sudo bash ufw_base.sh`.
 
 ## First-line diagnosis
 
@@ -37,7 +47,7 @@ sudo ufw status verbose        # "deny (outgoing)" = kill switch on
 ip route get 8.8.8.8           # should say "dev tun0"
 ip addr show tun0              # tunnel interface and its IP
 curl -s https://api.ipify.org  # should NOT be your home IP
-pgrep -x openvpn && pgrep -x qbittorrent-nox && pgrep -f checkip.sh
+pgrep -ax 'openvpn|qbittorrent-nox|checkip.sh'   # checkip.sh = CLI path only
 cat /etc/resolv.conf && lsattr /etc/resolv.conf   # 'i' flag = locked
 ```
 
@@ -46,7 +56,7 @@ Logs:
 | Path | Contents |
 | --- | --- |
 | `vpn_logs/latest.log` | Newest `checkip.sh` session (symlink) |
-| `vpn_logs/vpn.log` | `startvpn.sh` / `stopvpn.sh` events |
+| `vpn_logs/vpn.log` | `startvpn.sh` / `stopvpn.sh` events (gzipped to `vpn.log.1.gz` past 10 MB) |
 | `/var/log/openvpn.log` | OpenVPN daemon (`sudo tail -f`) |
 | `qbit.log` | qBittorrent stdout |
 
@@ -80,10 +90,10 @@ The web app streams its own log to the browser and keeps it in memory only.
      purpose (`--verify-x509-name`); do not remove the check, pick another
      server.
 4. **Try a different server** — download another `.ovpn` and start again.
-   Neither path swaps the config in the middle of a start: answer `n` at
-   `startvpn.sh`'s `Retry?` prompt and run it again, or press **Cancel &
-   Reset** in the web app (config downloads and uploads are refused while a
-   start is in progress).
+   `startvpn.sh` asks "Download a new OVPN file?" at the start of every
+   attempt, so answer `y` there on the next retry. In the web app, press
+   **Cancel & Reset** first: config downloads and uploads are refused while a
+   start is in progress.
 5. **Test the plain internet path** with the kill switch down:
    ```bash
    sudo bash ufw_base.sh
@@ -104,7 +114,7 @@ Check what was actually allowed:
 
 ```bash
 sudo ufw status verbose | grep "VPN server"
-grep "^remote " /etc/openvpn/client/*.ovpn
+sudo sh -c 'grep "^remote " /etc/openvpn/client/*.ovpn'   # root-only files
 ```
 
 ### Connected, but no internet
@@ -139,7 +149,9 @@ curl -s https://api.ipify.org
 dig +short myip.opendns.com @resolver1.opendns.com   # DNS-level check
 ```
 
-Also test at https://dnsleaktest.com from a browser on the same box.
+A browser-based test such as https://dnsleaktest.com only measures the machine
+the browser runs on, so it says nothing about a headless Pi — use the commands
+above on the Pi itself.
 
 To restart cleanly:
 
@@ -156,8 +168,7 @@ sleep 5
 ### The monitor keeps shutting everything down
 
 **This is the designed behaviour, not a fault.** Neither monitor reconnects on
-its own. Any of the following stops qBittorrent and exits with the kill switch
-left active:
+its own. Any of the following stops qBittorrent and exits:
 
 - OpenVPN process gone
 - `tun0` gone
@@ -165,9 +176,18 @@ left active:
 - a global IPv6 address appeared
 - external IP matches the home IP
 - three consecutive failed external-IP lookups
+- three fast checks in a row (OpenVPN process, `tun0`, route) whose command
+  did not answer (web monitor only)
 - the kill switch confirmed off, or three kill-switch checks in a row that UFW
   did not answer (web monitor only — `checkip.sh` checks the kill switch only
   at startup)
+
+The kill switch is left up on every trigger but one. When the trigger is the
+kill switch **confirmed off**, UFW is already open: the monitor kills
+qBittorrent at once and stops OpenVPN, but does not turn the kill switch back
+on. Re-apply it (Start VPN does) before torrenting again. The dashboard log
+still says "kill switch remains active" on that path; it is wrong there (see
+`TODO.md`).
 
 The `CRITICAL` line names which one fired — in `vpn_logs/latest.log` for the
 CLI monitor, in the dashboard log for the web one. There
@@ -175,9 +195,20 @@ is no `MAX_RECONNECT_ATTEMPTS` setting to raise; it does not exist in this
 codebase. `MAX_STARTUP_ATTEMPTS` only governs retries during initial connection.
 
 If the trigger is repeated IP-lookup failures on an otherwise healthy tunnel,
-the lookup services are being blocked or are slow. Widen the check interval.
-In the web app, raise **IP Check (s)** in the dashboard's Configure step — the
-web monitor never reads it from the config file. For the CLI monitor:
+read the diagnosis line logged with it: both monitors resolve a name and
+connect to a literal address to say which layer broke. The usual cause is
+**DNS**, not the lookup services: a nameserver outside your LAN that is not a
+public resolver (typically your ISP's) is reached through the tunnel, refuses
+queries from the VPN's exit IP, and every lookup hangs. `startvpn.sh` warns
+about this before it starts. Use a public resolver (1.1.1.1, 8.8.8.8) or one
+inside `LAN_CIDRS` — see "DNS placement" in `CLAUDE.md`. A longer check
+interval does not fix this.
+
+If the services really are just slow, widen the check interval. In the web
+app, raise **IP Check (s)** in the dashboard's **Configuration** panel and
+click **Save & Apply** (refused while qBittorrent is running; it replaces the
+monitor, so start the monitor again afterwards). The web monitor never reads
+the interval from the config file. For the CLI monitor:
 
 ```bash
 # vpn_config.conf
@@ -186,8 +217,9 @@ IP_CHECK_INTERVAL=30
 
 ### Monitor won't start
 
-`checkip.sh` refuses to run unless the kill switch is active and IPv6 is
-disabled. It says so and exits:
+`checkip.sh` disables IPv6 itself, then refuses to run if a global IPv6
+address is still present or the kill switch is not active. It says so and
+exits:
 
 ```bash
 sudo ufw status verbose | grep "deny (outgoing)"   # must match
@@ -214,19 +246,27 @@ precondition:
 
 The last one is a real leak indication. Everything else is a precondition.
 
+A client that is **already running** is a separate case: the web app accepts
+it only if its peer port is confirmed bound to `tun0`. Otherwise it logs
+CRITICAL ("already running but its tunnel bind is …") and refuses. Stop the
+client and start it again from the dashboard, which applies the config first.
+
 ### Web app can't apply the kill switch
 
-Almost always missing sudoers entries. Verify:
+Almost always missing sudoers entries. Verify, from the checkout directory:
 
 ```bash
 sudo -n ufw status verbose >/dev/null && echo "ufw: ok" || echo "ufw: MISSING"
 for s in ufw_base.sh ufw_killswitch.sh; do
-  sudo -n -l /bin/bash "/home/pi/VPN/$s" >/dev/null 2>&1 \
+  sudo -n -l /bin/bash "$PWD/$s" >/dev/null 2>&1 \
     && echo "$s: ok" || echo "$s: MISSING"
 done
 ```
 
-`sudo -l` only checks permission. Do not "test" `ufw_base.sh` by running it —
+`sudo -l` only checks permission. If your user already has a blanket
+`NOPASSWD: ALL` grant (the Raspberry Pi OS default for `pi`), every line passes
+whatever `/etc/sudoers.d/vpn-webapp` contains, so this check cannot tell you
+whether that file is right. Do not "test" `ufw_base.sh` by running it —
 it takes no options, and any run applies the base firewall, removing the kill
 switch.
 
@@ -243,12 +283,18 @@ this checkout**. See [INSTALL.md](INSTALL.md).
    ```bash
    pgrep -x qbittorrent-nox
    ```
-   Both paths treat an already-running client as success and will not start a
-   second one.
-2. **Run it in the foreground to see the error:**
+   Neither path starts a second one. `checkip.sh` treats a running client as
+   success; the web app accepts it only if its bind to `tun0` is confirmed
+   (see "Refusing to start qBittorrent" above).
+2. **Read its output.** Both paths send the client's stdout and stderr to
+   `qbit.log` in the checkout:
    ```bash
-   qbittorrent-nox     # Ctrl+C to stop
+   tail -50 qbit.log
    ```
+   Do not start `qbittorrent-nox` by hand to see the error. That skips the
+   tunnel checks and the config apply, so if the kill switch is down your
+   queued torrents resume on the ISP link at once. While it runs, Start VPN
+   and `ufw_base.sh` also refuse to run.
 3. **WebUI port taken?**
    ```bash
    sudo ss -tulpn | grep 8080
@@ -265,9 +311,14 @@ The session is bound to `tun0` by name *and* by its live IP. Confirm:
 
 ```bash
 grep -E "Interface|InterfaceAddress|Session.Port" ~/.config/qBittorrent/qBittorrent.conf
-sudo ss -tunp | grep qbittorrent    # source addresses should be the tun0 IP
+sudo ss -tlnp | grep qbittorrent    # listening sockets
 ip addr show tun0
 ```
+
+Only the **peer port** (`Session\Port`) has to be on the tun0 address. The
+WebUI listener (8080) is meant to be on `0.0.0.0` so the LAN can reach it, and
+WebUI or local API connections show LAN or `127.0.0.1` addresses — none of
+those is a leak.
 
 The peer listen port must match the UFW rules, which open 19806
 (`ufw_base.sh`). `qbt_config.py` does **not** manage the port, so changing it
@@ -276,8 +327,10 @@ peers are then blocked — not a leak, but slower torrents. If `Session\Port`
 above is not 19806, set it back in the WebUI, or change `ufw_base.sh` to
 match.
 
-If the binding is stale after a reconnect (tun0 got a new IP), restart the
-client; the bind is applied at start time from the address live at that moment.
+The bind is applied at start time from the tun0 address live at that moment.
+A reconnect cannot leave a stale one behind: `/api/reconnect` is refused while
+qBittorrent runs, Force Reconnect restarts the client with a fresh bind, and
+the web app refuses a running client whose bind it cannot confirm.
 
 ### The settings in the file are right, but qBittorrent's UI disagrees
 
@@ -291,14 +344,12 @@ config **once at startup** and rewrites the whole thing on exit, so:
 - a client started while `tun0` was down cannot bind to it and falls back to
   listening on everything — the kill switch is what keeps that contained.
 
-Either way it is not bound to the tunnel. Stop qBittorrent, then start it again
-through the web app's qBittorrent step (or `checkip.sh`), which applies the
-config *before* launching the process:
-
-```bash
-sudo pkill -x qbittorrent-nox
-.venv/bin/python qbt_config.py   # apply now; prints what it set
-```
+Either way it is not bound to the tunnel. Stop qBittorrent (the dashboard's
+qBittorrent step, or `sudo pkill -x qbittorrent-nox` and wait for
+`pgrep -x qbittorrent-nox` to print nothing — it can take up to 30s to save
+its settings and exit), then start it again through the web app's qBittorrent
+step (or `checkip.sh`), which applies the config *before* launching the
+process. There is no need to run `qbt_config.py` by hand.
 
 `qbt_config.py` warns on stderr if qBittorrent is already running, precisely
 because that write would be ignored and then discarded.
@@ -317,9 +368,12 @@ sudo ufw status verbose | grep -E "10\.|172\.|192\.168"
 ```
 
 ```bash
-# vpn_config.conf
+# ./vpn_config.conf in the checkout
 LAN_CIDRS="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16"
 ```
+
+Put it in the checkout's `vpn_config.conf`. `ufw_killswitch.sh` runs under
+`sudo`, where `$HOME` is `/root`, so it never sees `~/.vpn_config.conf`.
 
 Re-apply with `sudo bash ufw_killswitch.sh`. Rules added by hand are wiped the
 next time the kill switch is applied — it resets UFW first.
@@ -337,10 +391,14 @@ Restore:
 ```bash
 sudo bash ufw_base.sh
 sudo chattr -i /etc/resolv.conf
-sudo cp ~/.vpn_backups/resolv.conf.backup /etc/resolv.conf
+sudo mv ~/.vpn_backups/resolv.conf.backup /etc/resolv.conf   # if it exists
 sudo sysctl -w net.ipv6.conf.all.disable_ipv6=0
 sudo sysctl -w net.ipv6.conf.default.disable_ipv6=0
 ```
+
+Check `pgrep -x qbittorrent-nox` prints nothing first: `ufw_base.sh` refuses
+to run while the client is alive. `./remove_killswitch.sh` does all of this in
+the right order.
 
 The usual cause is killing the web app directly instead of running
 `bash stop_web.sh` — `pkill` skips the app's `restore_dns()` and
@@ -372,8 +430,8 @@ sudo -v
 ### High CPU from monitoring
 
 Widen the intervals. In the web app that is the **Fast Interval (s)** and **IP
-Check (s)** boxes in the dashboard's Configure step; the config file keys below
-are read only by the CLI monitor:
+Check (s)** boxes in the dashboard's **Configuration** panel; the config file
+keys below are read only by the CLI monitor:
 
 ```bash
 FAST_CHECK_INTERVAL=5
@@ -383,7 +441,7 @@ IP_CHECK_INTERVAL=30
 Also check for duplicates — a stale monitor from a previous session:
 
 ```bash
-pgrep -af checkip.sh
+pgrep -ax checkip.sh
 pgrep -ax qbittorrent-nox
 ```
 

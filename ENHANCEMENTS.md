@@ -8,18 +8,24 @@ live in `TODO.md`, not here.
 - **UFW kill switch** — `ufw_killswitch.sh` calls `ufw_base.sh` with
   `UFW_OUT_POLICY=deny`, so the deny-outgoing default is set *before* UFW is
   enabled. It then allows the VPN server endpoint (parsed from the `.ovpn`
-  `remote` line), `out on tun0`, DNS on the physical NIC, and the LAN. Applied
-  before OpenVPN starts; torn down only by an explicit Stop VPN, `stopvpn.sh`,
-  `stop_web.sh`, or `remove_killswitch.sh`.
+  `remote` line), `out on tun0`, DNS (port 53 to any host) on the physical
+  NIC, and the LAN. Applied before OpenVPN starts. Torn down by an explicit
+  stop (Stop VPN, Stop All, Cancel & Reset, `stopvpn.sh`, `stop_web.sh`,
+  `remove_killswitch.sh`) and, deliberately, by the reset after a failed start
+  attempt on either path — with nothing running at that point. A monitor
+  fail-stop leaves it up.
 - **Fail-closed ordering** — every teardown path stops qBittorrent and OpenVPN
   *before* relaxing the firewall, and every startup path raises the firewall
   before starting OpenVPN. Applying the kill switch does open a brief gap —
   `ufw --force reset` disables UFW until `enable` — so `ufw_base.sh` refuses to
   run while qBittorrent is alive, and nothing that torrents is running during
-  it. Both stops are polled to confirmation with a SIGKILL escalation
-  rather than assumed: if qBittorrent outlives both signals the firewall is
-  left locked down and the operator is told, since opening UFW under a live
-  client is the leak the ordering exists to prevent.
+  it. In the web app's `stop_vpn()` both stops are polled to confirmation
+  with a SIGKILL escalation rather than assumed: if qBittorrent outlives both
+  signals the firewall is left locked down and the operator is told, since
+  opening UFW under a live client is the leak the ordering exists to prevent.
+  The bash teardowns confirm qBittorrent the same way, but only `sleep 2`
+  after stopping OpenVPN, and the web fail-stop path does not wait for it
+  either — see `TODO.md`.
 - **DNS leak prevention** — `/etc/resolv.conf` replaced with Cloudflare
   1.1.1.1/1.0.0.1 and locked with `chattr +i`; the original is backed up to
   `~/.vpn_backups/resolv.conf.backup` and restored on shutdown. Web path only.
@@ -40,10 +46,12 @@ live in `TODO.md`, not here.
   warns rather than reporting success if the client is already running — a
   write under a running client is ignored at once and overwritten on exit.
 - **SSRF protection** — `.ovpn` download rejects non-HTTPS URLs, private,
-  loopback and reserved addresses, and unresolvable hosts. The resolved IP is
-  pinned for the duration of the fetch, proxies are disabled (a proxy would
-  re-resolve the hostname and defeat the pin), redirects are re-validated, and
-  the body is capped at 1 MB.
+  loopback and reserved addresses, and unresolvable hosts. In the web app the
+  resolved IP is pinned for the duration of the fetch, proxies are disabled (a
+  proxy would re-resolve the hostname and defeat the pin), redirects are
+  re-validated, and the body is capped at 1 MB. `startvpn.sh --ovpn-url` keeps
+  the scheme on redirects and the 1 MB cap, but `curl` resolves the name again
+  after the check, so it is a check rather than a pin.
 - **Payload validation** — a downloaded config with no `remote` line is
   rejected at download time rather than becoming a tunnel that never comes up.
 
@@ -52,8 +60,10 @@ live in `TODO.md`, not here.
 `VPNMonitor.torrent_start_blocked()` is the single choke point. It requires, in
 order: the monitor running, the OpenVPN process alive, `tun0` up, the default
 route on `tun0`, the kill switch active, and an external IP that resolves and
-differs from the home IP. `start_qbittorrent()` calls it, so *every* path goes
-through it, and `POST /api/qbt/start` calls it to return a 409 with the reason.
+differs from the home IP. `start_qbittorrent()` calls it, so *every* web path
+goes through it, and `POST /api/qbt/start` calls it to return a 409 with the
+reason. The CLI does not use it: `checkip.sh` runs its own checks before
+starting the client.
 
 The UI disables its Start button on the same conditions, but a disabled button
 is a hint and not a control — `curl`, a stale browser tab, or a VPN drop
@@ -61,18 +71,23 @@ between status polls all still reach the endpoint.
 
 Consequence worth knowing: qBittorrent refuses to start if the external-IP
 lookup fails, even on a healthy tunnel (~9s of timeouts first). Starting is
-strict; a *running* monitor tolerates three consecutive IP failures before
-shutting down.
+strict; a *running* monitor tolerates two consecutive IP failures and shuts
+down on the third.
 
 ## Fail-stop, not auto-reconnect
 
 Neither monitor reconnects on its own. Both watch for VPN process death, `tun0`
 disappearing, the default route leaving the tunnel, a newly appeared global
 IPv6 address, an exit IP matching the home IP, and three consecutive failed IP
-lookups; the web monitor also trips on a kill switch confirmed off or three
-unanswered kill-switch checks in a row. On any of those they stop qBittorrent and exit **with the kill switch
+lookups; the web monitor also trips on three unanswered fast checks in a
+row, a kill switch confirmed off, or three unanswered kill-switch checks in a
+row. On any of those they stop qBittorrent and exit **with the kill switch
 still active** — the web monitor also stops OpenVPN. The machine goes offline
 rather than silently reconnecting, which is precisely when leaks slip through.
+
+The exception is the kill switch confirmed off: UFW is already open, so the
+monitor kills qBittorrent at once (no 30s grace) and stops OpenVPN, but it
+does not turn the kill switch back on. That gap is tracked in `TODO.md`.
 
 `attempt_reconnect()` exists in `webapp/monitor.py` but only runs when you press
 **Force Reconnect**. There is no `MAX_RECONNECT_ATTEMPTS`; `MAX_STARTUP_ATTEMPTS`
@@ -120,7 +135,8 @@ With `QBT_AUTO_REMOVE=true`, the web app checks qBittorrent every
 `QBT_AUTO_REMOVE_INTERVAL` seconds (default 30, minimum 5) and removes every
 finished torrent, logging `Removed torrent (files kept): <name>` to the
 dashboard. The downloaded files are always left on disk — `deleteFiles=false`
-is hardcoded — and nothing seeds. Torrents that are moving or being rechecked
+is hardcoded — and a finished torrent seeds only until the next check.
+Torrents that are moving or being rechecked
 are left for a later check. It is quiet while qBittorrent is off and warns
 once, not every cycle, if the WebUI cannot be reached. Files the organizer
 moves away no longer leave qBittorrent complaining about missing data.
@@ -136,8 +152,8 @@ the same search order. See README.md for the live keys.
   state machine, IP leak detection, the SSRF guard, logging, the torrent start
   gate, the qBittorrent config merge, and finished-torrent removal.
 - **CI** — GitHub Actions runs `flake8 --select=E9,F`, pytest and `pip-audit`
-  (known CVEs in `webapp/requirements.txt`) on every push and PR to `master`. No `shellcheck` yet, on a mostly-bash project — see
-  `TODO.md`.
+  (known CVEs in `webapp/requirements.txt`) on every push and PR to `master`.
+  No `shellcheck` yet, on a mostly-bash project — see `TODO.md`.
 
 ## Documentation map
 

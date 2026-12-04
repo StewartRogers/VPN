@@ -31,7 +31,7 @@ difference is a bug you just found.
 ```bash
 ./startvpn.sh                  # CLI: config → kill switch → VPN → monitor → qbit
 ./start_web.sh                 # web dashboard on :5000
-./checkip.sh <home_ip>         # monitor alone (requires kill switch already up)
+./checkip.sh <home_ip>         # monitor, then qBittorrent (kill switch must be up)
 ./setup_venv.sh                # create ./.venv from webapp/requirements.txt
 
 .venv/bin/python vpn_active.py <home_ip>   # one-shot; exit 0 = secure, 1 = leak, 2 = error
@@ -53,9 +53,12 @@ The shell scripts resolve their interpreter by sourcing `py_env.sh`, which sets
 `VPN_PYTHON` to `./.venv/bin/python` when that exists and to `python3`
 otherwise. Call Python through `"$VPN_PYTHON"` in shell, never `python3`
 directly. Nothing in this project runs Python under `sudo` — every privileged
-call is a bash-level `sudo` of `ufw`/`openvpn`/`pkill`/`sysctl`. Keep it that
-way: `sudo` resets `PATH` and drops the venv, which would force absolute
-interpreter paths into `/etc/sudoers.d/vpn-webapp`.
+call is a bash-level `sudo` of a system tool: `ufw`, `openvpn`, `pkill`,
+`sysctl`, `bash` on the two `ufw_*.sh` scripts, and file tools for the DNS pin
+and the `.ovpn` install (`chattr`, `cp`, `tee`, `mv`, `rm`, `chmod`, `chown`,
+`cat /var/log/openvpn.log`). Keep it that way: `sudo` resets `PATH` and drops
+the venv, which would force absolute interpreter paths into
+`/etc/sudoers.d/vpn-webapp`.
 
 Live state, without any of the above:
 
@@ -90,17 +93,24 @@ indistinguishable from a torn-down firewall and fail-stopped a healthy session
 on every 3s browser poll and concurrent `ufw` runs contend on the xtables lock.
 
 `check_killswitch_active()` is the bool wrapper: it returns True only for
-`"active"`, so everything gated on it (`torrent_start_blocked()`, the monitor's
-startup check) still fails closed on an inconclusive probe.
+`"active"`, so everything gated on it still fails closed on an inconclusive
+probe. Its only callers are `torrent_start_blocked()` and the `/api/status`
+display. The web monitor has **no** kill-switch check at startup: `/api/start`
+checks only OpenVPN and tun0, and `_run()` does not ask UFW until its first
+slow-tier pass, so a monitor started without the kill switch runs until
+`KILLSWITCH_MAX_UNKNOWN` unanswered (or one confirmed-inactive) probes
+fail-stop it. The CLI's startup check is a separate bash function in
+`checkip.sh`.
 
-#The fast-tier checks are tri-state for the same reason
+The fast-tier checks are tri-state for the same reason
 (`probe_openvpn_process`, `probe_vpn_interface`, `probe_default_route` return
 True/False/None). `except: return False` meant a command that merely timed out
 under torrent load read as "the tunnel is gone" — on 2026-08-14 11:32 the
 monitor logged "VPN interface down" and tore everything down while OpenVPN's
 log shows tun0 up continuously. `FAST_MAX_UNKNOWN` retries an unanswered probe;
 a definite False still trips at once. When tun0 cannot be read the route is
-unknown, never "bypassing the tunnel".
+unknown, never "bypassing the tunnel". `check_ipv6_leak()` is the exception: it
+still returns False ("no leak") on any exception — see `TODO.md`.
 
 ## Failure response: fail-stop
 
@@ -108,8 +118,14 @@ unknown, never "bypassing the tunnel".
 matching the home IP, a *confirmed* inactive kill switch, three consecutive
 failed IP lookups, or three consecutive inconclusive kill-switch probes, the
 monitor stops qBittorrent and exits **with the kill switch still active**. The
-web monitor additionally stops OpenVPN. The box goes offline until the user
+web monitor additionally stops OpenVPN, and also trips on `FAST_MAX_UNKNOWN`
+consecutive unanswered fast-tier probes. The box goes offline until the user
 intervenes.
+
+The exception is the *confirmed inactive* trigger: UFW is already open and the
+fail-stop path does not re-apply it, so that exit leaves the kill switch
+**down**, although the log still says "kill switch remains active". Tracked in
+`TODO.md`.
 
 Note the asymmetry, and preserve it: a *confirmed* answer trips on the first
 check, an *unanswered* one gets `KILLSWITCH_MAX_UNKNOWN` attempts first. The
@@ -130,7 +146,9 @@ solely for the manual **Force Reconnect** button.
 confirmed gone → OpenVPN confirmed gone → UFW, IPv6, DNS restored — so each
 attempt starts from the same clean state as the first. Giving up after the
 last attempt resets too. If a reset cannot be confirmed, retrying stops at
-once with the kill switch up.
+once with the kill switch up. "Confirmed" covers the two processes only:
+`teardown_killswitch()`, `restore_ipv6()` and `restore_dns()` report nothing,
+so a failed `ufw_base.sh` still counts as a confirmed reset (see `TODO.md`).
 
 `_openvpn_start()` does **not** clean up after itself; the caller does. It used
 to call `_revert_killswitch_after_failed_start()`, which opened UFW and left the
@@ -191,18 +209,23 @@ is a leak:
    torrent load let `stop_qbittorrent()` report success without sending a
    signal, and both gates in `stop_vpn()` then passed.
 
-   Every check and kill matches the client by exact process name
-   (`pgrep -x` / `pkill -x qbittorrent-nox`), never `-f`. `-f` matched any
-   command line containing the text, so a terminal or editor that merely
-   mentioned it read as a live client and stopped a VPN start on 2026-11-18.
-   Safe in direction, but wrong, and `pkill -f` could signal those bystanders.
+   Every check and kill matches the client by exact process name (`pgrep -x` /
+   `pkill -x qbittorrent-nox`), never `-f` — except one place still open in
+   `TODO.md`: `stopvpn.sh`'s `stop_service_by_pid` falls back to `pgrep -f` /
+   `pkill -f "$service"` when there is no PID file. `-f` matched any command
+   line containing the text, so a terminal or editor that merely mentioned it
+   read as a live client and stopped a VPN start on 2026-11-18. Safe in
+   direction, but wrong, and `pkill -f` could signal those bystanders.
 
    The same rule applies in bash. `stopvpn.sh`, `stop_web.sh` and
    `remove_killswitch.sh` each re-check `pgrep -x qbittorrent-nox` after their
    SIGKILL and **halt rather than touch the firewall** if it is still there;
    `startvpn.sh`'s `cleanup_on_error` waits for the client to exit before
-   running `ufw_base.sh`, because Ctrl+C reaches the whole process group and
-   `checkip.sh` is inside its own 30s grace window at that moment.
+   running `ufw_base.sh`. It was written for a Ctrl+C reaching `checkip.sh`
+   mid-grace-window, but `checkip.sh` is started with `&` from a
+   non-interactive shell and so ignores SIGINT; the wait matters for a client
+   left over from an earlier session. It does not wait for OpenVPN, a
+   `--daemon` that is still running when UFW opens (`TODO.md`).
 
    How qBittorrent is stopped depends on whether traffic is currently exposed:
 
@@ -222,7 +245,9 @@ is a leak:
    leaves the wait to `confirm_qbittorrent_stopped()`. Until 2026-09-23 they
    SIGKILLed after 5s and 1s respectively.
 
-1. **The kill switch goes up before OpenVPN starts** and comes down only after
+1. **The kill switch goes up before OpenVPN starts** (`startvpn.sh
+   --no-killswitch` is the one deliberate exception: OpenVPN with no kill
+   switch, and so no monitor and no qBittorrent) and comes down only after
    qBittorrent and OpenVPN are confirmed stopped. Every teardown path
    (`stopvpn.sh`, `stop_web.sh`, `remove_killswitch.sh`, `stop_vpn()`) stops
    clients first, relaxes the firewall last. *Confirmed* is the operative word:
@@ -230,7 +255,9 @@ is a leak:
    so `stop_vpn()` polls both processes to exit (escalating to SIGKILL) and
    skips `teardown_killswitch()` entirely if qBittorrent is still alive —
    opening UFW under a live client hands it the ISP link. It logs CRITICAL and
-   leaves the kill switch up instead.
+   leaves the kill switch up instead. The bash teardowns confirm qBittorrent
+   but not OpenVPN (`pkill`, then `sleep 2`), and `remove_killswitch.sh` never
+   stops OpenVPN at all — both tracked in `TODO.md`.
 2. **`ufw_base.sh` applies its outgoing policy before `ufw --force enable`.**
    `UFW_OUT_POLICY=deny` (passed by `ufw_killswitch.sh`) must never be applied
    after enabling — that was a fail-open window on every kill-switch
@@ -239,33 +266,26 @@ is a leak:
    That does **not** make applying the kill switch fail-closed on its own.
    `ufw --force reset`, the script's first step, *disables* an already-enabled
    UFW (ufw's `frontend.reset()` calls `set_enabled(False)`), and nothing
-   filters until `enable` ~10 calls later. So `ufw_base.sh` **refuses to run
+   filters until `enable` 14 calls later. So `ufw_base.sh` **refuses to run
    while `qbittorrent-nox` is alive** — the one choke point every kill-switch
    application and every teardown goes through. Start VPN and
    `/api/configure` refuse the same state earlier with a clearer message, and
    `remove_killswitch.sh` re-checks before its `ufw disable` fallback so a
    refusal never escalates into an unfirewalled host.
-3. **Torrenting starts only through `torrent_start_blocked()`**, which requires
-   monitor running → OpenVPN alive → `tun0` up → default route on `tun0` → kill
-   switch active → external IP resolves and differs from home IP.
+3. **Web torrenting starts only through `torrent_start_blocked()`**, which
+   requires monitor running → OpenVPN alive → `tun0` up → default route on
+   `tun0` → kill switch active → external IP resolves and differs from home IP.
+   The CLI has no single gate: `checkip.sh` runs its own inline checks before
+   starting the client.
 4. **Tunnel verification is route-based, not interface-based.** `tun0`
    existing proves nothing; require the default route on it *and* a non-home
    exit IP.
 
-### Web step ordering
-
-The web UI has four separate steps: config, VPN, monitor, qBittorrent. Starting
-the VPN starts **only** the VPN — it does not chain into the monitor or the
-client. That is deliberate; an earlier revision chained all three and it took
-the ordering away from the operator. The safety that chaining provided lives in
-`torrent_start_blocked()`'s monitor-running check instead.
-
-The CLI path does still chain (`startvpn.sh` → `checkip.sh` → qBittorrent),
-because it is one foreground session the operator is watching.
-
 There is no status script. `vpn_status.sh` was removed — nothing called it, and
-it reported the kill switch by grepping `iptables -L OUTPUT`, which never
-matches because UFW keeps its rules in `ufw-user-output`.
+it reported the kill switch by grepping the kernel's plain `OUTPUT` chain, which
+never matches because UFW keeps its rules in `ufw-user-output`.
+
+The web path's step ordering is under "Web UI step ordering" below.
 
 ## qBittorrent configuration
 
@@ -310,15 +330,17 @@ Leave them alone; writing there does nothing.
 ## Firewall
 
 **UFW exclusively.** There are no `iptables` calls in this project;
-`ufw_base.sh` and `ufw_killswitch.sh` are the only things that touch the
-firewall. Do not add `iptables` commands, including in documentation or
-troubleshooting steps — they read as authoritative and are actively harmful
-here (flushing `OUTPUT` breaks UFW without disabling it).
+`ufw_base.sh` and `ufw_killswitch.sh` are the only things that apply firewall
+rules (`remove_killswitch.sh` can also `ufw --force disable`). Do not add
+`iptables` commands, including in documentation or troubleshooting steps — they
+read as authoritative and are actively harmful here (flushing `OUTPUT` breaks
+UFW without disabling it).
 
 UFW only covers IPv6 if `/etc/default/ufw` has `IPV6=yes`. `ufw_base.sh` checks
 and auto-corrects this on every run — it is the single line every kill-switch
 guarantee depends on. IPv6 is also disabled at the kernel level
-(`sysctl net.ipv6.conf.*.disable_ipv6=1`) before OpenVPN starts, as defense in
+(`sysctl -w` of `net.ipv6.conf.all.disable_ipv6=1` and
+`net.ipv6.conf.default.disable_ipv6=1`) before OpenVPN starts, as defense in
 depth.
 
 ### Nothing is reachable over the tunnel but the peer port
@@ -352,6 +374,14 @@ DNS *before* the VPN starts proves nothing: those queries leave on the physical
 interface and an ISP resolver answers them happily. Only the routing
 arrangement is diagnosable up front.
 
+This section describes the resolver you already have, which is what the CLI
+path uses. The **web path** sidesteps it: `setup_dns()` backs up
+`/etc/resolv.conf` to `~/.vpn_backups/resolv.conf.backup`, writes Cloudflare's
+1.1.1.1 / 1.0.0.1 into it and locks it with `chattr +i`; `restore_dns()` moves
+the backup back on teardown. A leftover backup makes the next `setup_dns()`
+assume the pin is already applied and skip it, so restore with `mv`, never
+`cp`.
+
 When an IP check fails, `vpn_active.diagnose_ip_failure()` resolves a name and
 connects to a literal address to say which layer broke. Both monitors call it —
 `checkip.sh` on every `error` result, the web monitor only on the third
@@ -369,22 +399,38 @@ either path to use it. **Several keys in it are read by nothing**
 describes the opposite of current behaviour: the kill switch is mandatory.
 
 Live keys: `FAST_CHECK_INTERVAL`, `IP_CHECK_INTERVAL`, `MAX_STARTUP_ATTEMPTS`,
-`MAX_SESSIONS`, `VPN_CLIENT_HOME`, `VPN_LOG_FILE`, `PID_DIR`, `LOG_DIR`,
-`BACKUP_DIR`, `QBT_SAVE_PATH`, `QBT_MAX_ACTIVE_DOWNLOADS`, `QBT_AUTO_REMOVE`,
-`QBT_AUTO_REMOVE_INTERVAL`, `LAN_CIDRS`, and `QBT_WEBUI_USER` /
-`QBT_WEBUI_PASS` (web path; the fallback login when the localhost API path is
-refused).
+`MAX_SESSIONS`, `PID_DIR`, `LOG_DIR`, `QBT_SAVE_PATH`,
+`QBT_MAX_ACTIVE_DOWNLOADS`, `QBT_AUTO_REMOVE`, `QBT_AUTO_REMOVE_INTERVAL`,
+`LAN_CIDRS`, and `QBT_WEBUI_USER` / `QBT_WEBUI_PASS` (web path; the fallback
+login when the localhost API path is refused).
+
+Live with limits:
+
+- `VPN_CLIENT_HOME`, `VPN_LOG_FILE` — read by `startvpn.sh` only.
+  `ufw_killswitch.sh` and the web app hardcode `/etc/openvpn/client/` and
+  `/var/log/openvpn.log`, so changing `VPN_CLIENT_HOME` makes the CLI dial one
+  `.ovpn` while its kill switch whitelists another (`TODO.md`).
+- `BACKUP_DIR` — only `mkdir`ed by `stopvpn.sh`. The DNS backup always lives
+  in `~/.vpn_backups` (`monitor.py`, `stop_web.sh`, `remove_killswitch.sh`).
+- `LAN_CIDRS` — read by `ufw_killswitch.sh` under `sudo`, where `$HOME` is
+  `/root`, so only the checkout's `./vpn_config.conf` counts for it.
+- `QBT_STOP_GRACE` — not in the example file, but the bash scripts source the
+  config first, so a value there overrides the 30s grace. It must not be set
+  lower (see invariant 0).
+- `BIND_HOST`, `PORT`, `HOME_IP`, `ACCESS_LOG` — `start_web.sh` sources the
+  config and passes these through to the web app.
 
 `FAST_CHECK_INTERVAL` and `IP_CHECK_INTERVAL` are live for `checkip.sh` only.
 The web monitor takes `fast_interval` / `ip_interval` from `/api/configure`,
-i.e. the dashboard's Configure form (defaults 2 and 10 in `index.html`), and
-never reads the config file for them.
+i.e. the dashboard's Configuration panel (defaults 2 and 10 in `index.html`),
+and never reads the config file for them.
 
 ## Logs
 
 - `vpn_logs/session_<timestamp>.log` — one `checkip.sh` run; `latest.log`
   symlinks the newest; pruned to `MAX_SESSIONS`
-- `vpn_logs/vpn.log` — `startvpn.sh` / `stopvpn.sh`, rotated to `vpn.log.1`
+- `vpn_logs/vpn.log` — `startvpn.sh` / `stopvpn.sh`; past 10 MB it is moved
+  to `vpn.log.1` and gzipped to `vpn.log.1.gz`
 - `/var/log/openvpn.log` — OpenVPN daemon
 - `qbit.log` — qBittorrent stdout
 
@@ -393,24 +439,32 @@ The web app keeps its log in memory and streams it over SSE.
 ## Dependencies
 
 `python3` (3.10+) and `python3-venv`; `openvpn`, `qbittorrent-nox`, `ufw`; and
-`pgrep`, `ip`, `curl`, `ss`, `sudo`.
+`pgrep`, `ip`, `curl`, `ss`, `sudo`, `ping` (Stop All's sanity check),
+`getent` (`ufw_killswitch.sh`) and `chattr` (web DNS pin).
 
-`requests` and `flask` are **not** system packages — they live in `./.venv`,
-created by `setup_venv.sh` from `webapp/requirements.txt`. The venv is created
-without `--system-site-packages` on purpose, so `requirements.txt` is the one
-source of truth rather than the venv half-inheriting apt's `python3-requests`.
+`requests`, `flask` and `python-dotenv` are **not** system packages — they live
+in `./.venv`, created by `setup_venv.sh` from `webapp/requirements.txt`. The
+venv is created without `--system-site-packages` on purpose, so
+`requirements.txt` is the one source of truth rather than the venv
+half-inheriting apt's `python3-requests`. `webapp/app.py` imports
+`python-dotenv` unconditionally, but `start_web.sh` only checks for `requests`
+and `flask`.
 
 ## sudo requirements (web app)
 
 The user running the web app needs passwordless sudo for OpenVPN, `pkill`,
-`ufw`, both `ufw_*.sh` scripts, `sysctl`, and the DNS tools. The full
+`ufw`, both `ufw_*.sh` scripts, `sysctl`, the DNS tools (`chattr`, `cp`,
+`tee`), and the `.ovpn` install and log tools (`mv`, `rm`, `chmod`, `chown`,
+`cat /var/log/openvpn.log`). The full
 `/etc/sudoers.d/vpn-webapp` template lives in **INSTALL.md** — keep it there,
 not duplicated here, and adjust the two `bash` paths to this checkout.
 
-Without the `ufw` and `bash` entries, `setup_killswitch()` fails,
-`check_killswitch_active()` returns `False`, and the monitor refuses to start.
+Without the `ufw` and `bash` entries, `setup_killswitch()` fails and
+`check_killswitch_active()` returns `False`, so qBittorrent is refused. A
+monitor started anyway gets `"unknown"` from every probe and fail-stops after
+`KILLSWITCH_MAX_UNKNOWN` slow-tier checks (~30s).
 
-### Binding qBittorrent to the tunnel
+## Binding qBittorrent to the tunnel
 
 **Whether the config file does this depends on the qBittorrent version.**
 
@@ -439,36 +493,14 @@ and compares** — a 200 means the request was accepted, not that the bind took,
 which is exactly how the file approach failed unnoticed. Auth tries the
 unauthenticated localhost path first (`WebUI\LocalHostAuth=false`) and falls
 back to `QBT_WEBUI_USER` / `QBT_WEBUI_PASS` from `vpn_config.conf`. If the bind
-cannot be applied and confirmed, qBittorrent is stopped.
+cannot be applied and confirmed over the API, qBittorrent is stopped. (The
+socket check that follows is softer — see "Verifying the tunnel bind".)
 
 Keep `apply_tunnel_bind()` even though 5.1.0 honours the file. Its job is
 the read-back, not only the write: an older client, a package downgrade, or a
 config that qBittorrent rewrote on exit would otherwise go unnoticed, exactly
 as the 4.2.5 failure did. Writing the keys is still not the same as having
 confirmed the bind.
-
-### Auto-removing finished torrents (web path only)
-
-`webapp/torrent_cleanup.py` runs one background thread, started once from
-`app.py`'s `__main__` block (never at import, so tests get no live poller).
-Every `QBT_AUTO_REMOVE_INTERVAL` seconds, when `QBT_AUTO_REMOVE` is true, it
-lists `filter=completed` torrents over the WebUI API and removes each with
-`deleteFiles=false`, one per call, logging `Removed torrent (files kept):
-<name>`. Both keys are re-read every cycle.
-
-- **`deleteFiles` is hardcoded `"false"`.** No setting may change it.
-- States `moving`, `checkingUP` and `checkingResumeData` are skipped for a
-  later cycle, and `progress < 1` is never removed whatever the filter says.
-- It goes through the module-level `qbt_api()` in `monitor.py` (lifted from
-  `VPNMonitor._qbt_api`, which is now a wrapper), because it must work while
-  `monitor` is `None`. It logs to the current monitor's dashboard log, or
-  stdout when none exists yet.
-- Silent while `qbittorrent-nox` is not running. When it is running but the
-  API fails, one WARNING after `OUTAGE_GRACE_CYCLES` (2) consecutive failures
-  — the WebUI is briefly unreachable after every launch — and one line on
-  recovery. A client stopping mid-outage clears it silently.
-- It touches nothing safety-relevant: localhost only, no tunnel, kill-switch
-  or `qBittorrent.conf` changes.
 
 ### Verifying the tunnel bind
 
@@ -491,9 +523,43 @@ The probe is tri-state for the same reason as the kill-switch one. libtorrent
 opens its peer socket seconds after the process starts, so a socket that is not
 there yet is `"unknown"` and gets retried for `QBT_BIND_CONFIRM`; only a socket
 that is open on the wrong address is `"unbound"`. Absent is not the same as
-wrong.
+wrong. If it is still `"unknown"` when `QBT_BIND_CONFIRM` runs out, the client
+is **kept** with a WARNING ("Could not confirm the tunnel bind"); only
+`"unbound"` stops it. With no `Session\Port` in the live file the probe stays
+`"unknown"` permanently, while `apply_tunnel_bind()` falls back to 19806.
+
+## Auto-removing finished torrents (web path only)
+
+`webapp/torrent_cleanup.py` runs one background thread, started once from
+`app.py`'s `__main__` block (never at import, so tests get no live poller).
+Every `QBT_AUTO_REMOVE_INTERVAL` seconds, when `QBT_AUTO_REMOVE` is true, it
+lists `filter=completed` torrents over the WebUI API and removes each with
+`deleteFiles=false`, one per call, logging `Removed torrent (files kept):
+<name>`. Both keys are re-read every cycle.
+
+- **`deleteFiles` is hardcoded `"false"`.** No setting may change it.
+- States `moving`, `checkingUP` and `checkingResumeData` are skipped for a
+  later cycle, and `progress < 1` is never removed whatever the filter says.
+- It goes through the module-level `qbt_api()` in `monitor.py` (lifted from
+  `VPNMonitor._qbt_api`, which is now a wrapper), because it must work while
+  `monitor` is `None`. It logs to the current monitor's dashboard log, or
+  stdout when none exists yet.
+- Silent while `qbittorrent-nox` is not running. When it is running but the
+  API fails, one WARNING after `OUTAGE_GRACE_CYCLES` (2) consecutive failures
+  — the WebUI is briefly unreachable after every launch — and one line on
+  recovery. A client stopping mid-outage clears it silently.
+- It touches nothing safety-relevant: localhost only, no tunnel, kill-switch
+  or `qBittorrent.conf` changes.
 
 ## Web UI step ordering
+
+The web UI has four separate steps: config, VPN, monitor, qBittorrent. Starting
+the VPN starts **only** the VPN — it does not chain into the monitor or the
+client. That is deliberate; an earlier revision chained all three and it took
+the ordering away from the operator. The safety that chaining provided lives in
+`torrent_start_blocked()`'s monitor-running check instead. The CLI path does
+still chain (`startvpn.sh` → `checkip.sh` → qBittorrent), because it is one
+foreground session the operator is watching.
 
 Start order is VPN -> monitor -> qBittorrent; stop order is the reverse, and a
 layer may only be stopped once everything above it is already stopped. This is
@@ -510,6 +576,8 @@ enforced in two places, and both are required:
   return 409. The retry loop would otherwise re-apply the kill switch and
   relaunch OpenVPN behind a Stop All, or race a config install that deletes
   the old `.ovpn` first. Cancel & Reset is the way out of that state.
+  `/api/vpn/stop` is **not** on that list yet: the button is disabled while
+  starting, but the server accepts the request — an open gap (`TODO.md`).
 
 Start VPN is refused while qBittorrent is running, not only while OpenVPN is.
 It reapplies the kill switch, and see invariant 2 for why that must never
@@ -521,8 +589,9 @@ stale tab, or a state change between 3s status polls all bypass.
 
 ## File organizer
 
-Four steps, each unlocked only by the previous one finishing: scan -> rename ->
-move -> delete.
+Four steps: scan -> rename -> move -> delete. Rename and Move both unlock after
+a scan — renaming is optional — and Delete unlocks only once a move job reports
+`complete`.
 
 There are **two destinations, Movies and TV**, mirroring `organize.py`'s
 interactive prompt, and every scanned row is tagged with one of them (or Skip).
@@ -543,8 +612,9 @@ repo checkout — and files were moved into it while the job reported success.
 `/mnt/media/Movies` is the normal library layout, and refusing it made the move
 step unusable for exactly the arrangement most people have. Only a destination
 *equal to* the source is refused, because `dst` would equal `src` for every file
-at the root. The nesting was never the hazard — the delete step was, and three
-guards address it directly. Keep all three; each one alone is insufficient:
+at the root (and `/`, which is treated as unset). The nesting was never the
+hazard — the delete step was, and three guards address it directly. Keep all
+three; each one alone is insufficient:
 
 1. `scan_directory(exclude_paths=...)` keeps the destinations out of the walk,
    so an already-filed library never enters the operation list. Matched **by
@@ -583,23 +653,30 @@ Job records are mirrored to `organizer_jobs.json` (gitignored; override with
 `GET /api/files/move` lists them newest first and the page reattaches to a
 running one on load — before that the job id lived only in a JavaScript
 variable, so a reload during a 20GB copy left the copy running with nothing
-able to see it and step 4 permanently locked. Writes happen per file, not per
-chunk, and go through a temp file plus `os.replace` so a poll never reads a
-half-written record.
+able to see it and step 4 permanently locked. Polls read the in-memory
+`_jobs`; the file is for `_load_jobs()` at the next start. Writes happen per
+file, not per chunk, and go through a temp file plus `os.replace` so a crash
+mid-write never leaves `_load_jobs()` a half-written record.
 
 A job ends in one of three states, and `state == "complete"` is what unlocks
 step 4 — so it has to mean something:
 
 - **`interrupted`** — still marked `running` at load time, so its copy thread
   died with the old process. Never silently promoted to `complete`; the
-  operator rescans and moves again, and the files that did finish are recorded
-  as `moved` and skip as duplicates on the second pass.
-- **`failed`** — every file errored and nothing moved. It used to report
-  `complete` regardless, so a job that moved nothing presented as a success
-  with a live Delete button. `/api/files/cleanup` returns 409 on it.
-- **`complete`** — at least one file moved. A *partial* success stays
-  `complete` on purpose: the files that did move are real, and cleanup only
-  ever visits folders reported as `moved`.
+  operator rescans and moves again. Files that finished had their source
+  removed, so the rescan simply no longer lists them. The file that was
+  mid-copy left a truncated destination behind, and the retry reports
+  "Destination exists with different size" until it is deleted by hand — an
+  open gap (`TODO.md`).
+- **`failed`** — at least one file errored and none moved (skipped duplicates
+  do not count either way). It used to report `complete` regardless, so a job
+  that moved nothing presented as a success with a live Delete button.
+  `/api/files/cleanup` returns 409 on it.
+- **`complete`** — everything else: at least one file moved, or nothing
+  errored. A *partial* success stays `complete` on purpose: the files that did
+  move are real, and cleanup only ever visits folders reported as `moved`. A
+  job whose files were all skipped is also `complete`; cleanup then answers
+  "Nothing was moved".
 
 The copy is deliberately in-process rather than `rsync`: `move_file()` verifies
 the destination size before unlinking the source, and that verification is what
@@ -650,11 +727,11 @@ it is all of `Downloads/`.
 `_jobs` is module-level and the copy runs on a daemon thread that goes on
 calling `_save_jobs()` after the test that started it returns.
 `tests/test_organizer_move.py` therefore points `_JOBS_FILE` at a temp path for
-the whole **session**, not per test: a per-test `monkeypatch` is undone at teardown
-and the still-running thread's next write then lands in the repo's real
-`organizer_jobs.json`. The per-test fixture also clears `_jobs`, without which
-`_save_jobs()` rewrites every job from every earlier test on each file copied
-and the suite eventually times itself out.
+the whole **session**, as well as per test: a per-test `monkeypatch` alone is
+undone at teardown and the still-running thread's next write then lands in the
+repo's real `organizer_jobs.json`. The per-test fixture also clears `_jobs`,
+without which `_save_jobs()` rewrites every job from every earlier test on each
+file copied and the suite eventually times itself out.
 
 The folder browser (`/api/files/browse`) intentionally browses anywhere the web
 app user can read — the user chose that over an allowlist. It is still behind
@@ -708,16 +785,18 @@ app user can read — the user chose that over an allowlist. It is still behind
   Fixing that properly means asserting the exit IP *matches the VPN server*, a
   design change rather than a patch.
 - The `.ovpn` fetch has an SSRF guard (HTTPS only, private/reserved addresses
-  rejected, DNS pinned, proxies disabled, redirects re-validated, 1 MB cap).
-  Do not loosen it for convenience. `startvpn.sh --ovpn-url` has the bash
+  rejected, DNS pinned, proxies disabled, redirects re-validated, 1 MB cap). Do
+  not loosen it for convenience. `startvpn.sh --ovpn-url` has the bash
   equivalent — `validate_url()` requires `https://`, `reject_private_host()`
   refuses a host resolving outside global address space, and the `curl` call
   pins the scheme across redirects with a 1 MB cap and a `remote`-line check on
-  the payload. It is deliberately weaker than the web path in one respect: the
-  name is resolved for the check and again by `curl`, so it is a check, not a
-  pin. This URL decides which server the tunnel terminates at *and* which
-  endpoint `ufw_killswitch.sh` whitelists, so it accepted plain `http://` for
-  far too long.
+  the payload. It is weaker than the web path in one respect: the name is
+  resolved for the check and again by `curl`, so it is a check, not a pin. It is
+  *stricter* in another: `is_global` also rejects CGNAT `100.64.0.0/10`, which
+  the web path's private/reserved test lets through (`TODO.md`). This URL
+  decides which server the tunnel terminates at *and* which endpoint
+  `ufw_killswitch.sh` whitelists, so it accepted plain `http://` for far too
+  long.
 - `ufw_killswitch.sh` and `ufw_base.sh` **verify what they applied and exit
   non-zero if it did not take.** Every `ufw` call in both is silenced and
   unchecked, and both scripts used to end on an `echo`, so they exited 0
@@ -726,11 +805,11 @@ app user can read — the user chose that over an allowlist. It is still behind
   A failed `default deny outgoing` followed by a successful `enable` produced a
   live firewall with outgoing **allowed**, reported as ACTIVE. Keep the
   `ufw status verbose` assertions at the end of both.
-- `organize.py` (the CLI organizer) now has the guards the web path has:
-  `_touches_destination()` refuses to `rmtree` a folder that is, contains, or
-  sits inside a Movies/TV destination — with the nested library layout above,
-  that folder *is* the library it just filed into. The delete prompt also never
-  defaults to yes, and counts every surviving file rather than only the videos
-  that were skipped, so subtitles and artwork are no longer deleted unmentioned.
-  `_dest_dir_prompt()` rejects a blank folder on the raw string, for the same
-  `realpath("") == cwd` reason as the web path.
+- `organize.py` (the CLI organizer) has the web path's guard 3, not guards 1 and
+  2 (`TODO.md`): `_touches_destination()` refuses to `rmtree` a folder that is,
+  contains, or sits inside a Movies/TV destination — with the nested library
+  layout above, that folder *is* the library it just filed into. The delete
+  prompt also never defaults to yes, and counts every surviving file rather than
+  only the videos that were skipped, so subtitles and artwork are no longer
+  deleted unmentioned. `_dest_dir_prompt()` rejects a blank folder on the raw
+  string, for the same `realpath("") == cwd` reason as the web path.

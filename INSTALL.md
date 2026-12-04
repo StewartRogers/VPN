@@ -7,7 +7,8 @@
 - An OpenVPN provider that issues `.ovpn` config files
 
 Packages: `openvpn`, `qbittorrent-nox`, `ufw`, `python3` (3.10 or newer),
-`python3-venv`, `curl`. The Python libraries (`flask`, `requests`) go into a
+`python3-venv`, `curl`. The Python libraries (`flask`, `requests`,
+`python-dotenv`, plus `pytest` and `pip-audit` for the tests) go into a
 project virtualenv, not into the system Python.
 
 There is no `iptables` dependency — the firewall is UFW exclusively.
@@ -62,7 +63,8 @@ qbittorrent-nox
 # accept the disclaimer, note the temporary password, Ctrl+C to stop
 ```
 
-Then set a permanent password through the WebUI at `http://localhost:8080`.
+Then set a permanent password through the WebUI at `http://<pi-ip>:8080`
+(`localhost` only works from a browser on the Pi itself).
 
 This project manages `~/.config/qBittorrent/qBittorrent.conf` at start time
 through `qbt_config.py`, which both start paths call. It owns a short list of
@@ -75,9 +77,11 @@ credentials, categories and speed limits survive. The tracked
 `qBittorrent.conf` in the repo is only a seed for a first run, when no config
 exists yet.
 
-**The peer listen port is not managed.** The UFW rules open 19806 and the seed
-config uses 19806, but if the port is later changed in the WebUI (Tools →
-Options → Connection) the two no longer match and incoming peers are blocked —
+**The peer listen port is not managed.** The UFW rules open 19806. Because
+the first run above creates qBittorrent's own config, the repo's seed (which
+uses 19806) is never copied in, and qBittorrent has picked a random port. Set
+**Tools → Options → Connection → Port used for incoming connections** to
+`19806` in the WebUI now. If the two ever differ, incoming peers are blocked —
 not a leak, just slower torrents. Keep it at 19806, or change `ufw_base.sh` to
 match.
 
@@ -92,7 +96,10 @@ Get an `.ovpn` file from your provider. Any of these work:
 - Let `startvpn.sh` download it — answer `y` to `Download a new OVPN file?` and
   paste the URL
 - Pass `--ovpn-url https://…` on the command line
-- Drop the file in the project directory and let the script install it
+- Drop the file in the project directory and answer `n` to `Download a new
+  OVPN file?` — `startvpn.sh` moves it into `/etc/openvpn/client/`, but only
+  when that folder has no `.ovpn` yet (answering `y` deletes it instead). The
+  web app never looks in the project directory.
 - Place it in `/etc/openvpn/client/` yourself
 
 Both paths select the **newest** `.ovpn` in `/etc/openvpn/client/` by mtime.
@@ -148,18 +155,23 @@ pi ALL=(ALL) NOPASSWD: /bin/cp /etc/resolv.conf *
 ```
 
 Without the `ufw` and `bash` entries the web app cannot apply the kill switch:
-`setup_killswitch()` fails, `check_killswitch_active()` returns `False`, and the
-monitor refuses to start.
+`setup_killswitch()` fails and Start VPN does not complete. qBittorrent is
+refused too, because `check_killswitch_active()` returns `False`. A monitor
+started anyway gets no answer from UFW and shuts everything down after three
+kill-switch checks (about 30 seconds).
 
-Verify:
+Verify, from the checkout directory:
 
 ```bash
 sudo -n ufw status verbose >/dev/null && echo "ufw: ok" || echo "ufw: MISSING"
 for s in ufw_base.sh ufw_killswitch.sh; do
-  sudo -n -l /bin/bash "/home/pi/VPN/$s" >/dev/null 2>&1 \
+  sudo -n -l /bin/bash "$PWD/$s" >/dev/null 2>&1 \
     && echo "$s: ok" || echo "$s: check the bash path above"
 done
 ```
+
+If your user already has a blanket `NOPASSWD: ALL` grant (the Raspberry Pi OS
+default for `pi`), every line passes regardless of this file.
 
 `sudo -l <command>` only asks whether the command is allowed; it does not run
 it. Never test the scripts by running them: `ufw_base.sh` takes no options, so
@@ -205,7 +217,8 @@ prompts at all.
 
 Configure it with environment variables or `webapp/.env` — see the Web app
 section of [README.md](README.md). Stop it with `bash stop_web.sh`, which runs
-the same ordered teardown as `stopvpn.sh`. Do **not** just kill the Flask
+the same ordered teardown as `stopvpn.sh` and also restores DNS and IPv6 (only
+the web path changes them). Do **not** just kill the Flask
 process: qBittorrent and OpenVPN keep running with nothing monitoring the
 tunnel, and the DNS and IPv6 restore is skipped, leaving `/etc/resolv.conf`
 locked. (The kill switch stays up, so traffic is still confined to the
@@ -244,14 +257,32 @@ and IPv6. See [TROUBLESHOOTING.md](TROUBLESHOOTING.md) for more.
 
 ## Uninstalling
 
+Stop everything with the teardown for the path you used. Only `stop_web.sh`
+(and `remove_killswitch.sh`) restore DNS and IPv6; `stopvpn.sh` does not,
+because the CLI never changes them.
+
 ```bash
-./stopvpn.sh --shutdown-only
+bash stop_web.sh                  # web app
+./stopvpn.sh --shutdown-only      # CLI
+```
+
+Then check the DNS backup is gone **before** deleting anything.
+`~/.vpn_backups/resolv.conf.backup` is the only copy of your original
+`/etc/resolv.conf`. If it is still there, run `./remove_killswitch.sh`, which
+puts it back.
+
+```bash
+ls ~/.vpn_backups/resolv.conf.backup     # want "No such file or directory"
+sudo rm /etc/sudoers.d/vpn-webapp        # the passwordless sudo grants
 sudo apt-get remove openvpn qbittorrent-nox      # optional
 rm -rf ~/.vpn_config.conf ~/.vpn_backups ./vpn_logs /tmp/vpn_pids
 ```
 
-Confirm the firewall is back to normal afterwards with `sudo ufw status verbose` —
-outgoing should read `allow`.
+Check the firewall afterwards with `sudo ufw status verbose`: outgoing should
+read `allow`. UFW is left **enabled with this project's base rules**, not as
+it was before installing: inbound is denied except 22, 443, 32400, 8080, 5000
+and 19806 (TCP/UDP), with those service ports also denied on `tun0`. Adjust or
+`sudo ufw delete` them to suit.
 
 ## Support
 

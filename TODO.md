@@ -34,7 +34,10 @@ implemented* is described in `ENHANCEMENTS.md`, not here.
 > - **`./remove_killswitch.sh`** from a live session: stops qBittorrent first,
 >   then relaxes the firewall.
 > - **Ctrl+C** during `./startvpn.sh` while it is still connecting: cleans up,
->   and relaxes the firewall only once nothing is left running.
+>   and relaxes the firewall only once qBittorrent is gone. OpenVPN is a
+>   `--daemon` and will still be running when UFW opens — that is the known
+>   gap below ("`startvpn.sh` relaxes UFW with the OpenVPN daemon still
+>   running"), not a test failure.
 > - **qBittorrent WebUI login** still works after a stop (the saved config
 >   looked intact; a login confirms it). Also open the WebUI from another LAN
 >   machine to finish the "LAN access unchanged" check.
@@ -50,6 +53,64 @@ implemented* is described in `ENHANCEMENTS.md`, not here.
 > The Start VPN "Stop qBittorrent first" refusal only appears with the VPN down
 > and qBittorrent up, which can't safely be set up by hand; the automated tests
 > cover it.
+
+---
+
+## Open — from the 2026-12-04 docs review
+
+A five-agent accuracy review of every `.md` file against the code. The doc
+errors were fixed on master the same day; these are the code problems it
+surfaced, for a branch.
+
+**Leak checks and ordering**
+
+- **The web leak check honours `HTTPS_PROXY`.** `detect_external_ip()`
+  (`webapp/monitor.py:240`) calls `requests.get(url, timeout=3)` with no
+  `proxies=` override, so a proxy variable in the environment that starts
+  `start_web.sh` makes the monitor and `torrent_start_blocked()` compare the
+  proxy's exit IP. `vpn_active.py:152` was fixed 2026-09-23; the web path never
+  was. The local WebUI `requests.Session` (`monitor.py:200`, used by
+  `apply_tunnel_bind()` and `torrent_cleanup.py`) does not disable proxies
+  either — set `trust_env = False` there.
+- **`/api/vpn/stop` is accepted mid-start.** `_ordering_violation("vpn_stop")`
+  (`webapp/app.py:202`) has no `vpn_starting` check, so a stale tab or `curl`
+  races the retry loop, which re-applies the kill switch and relaunches
+  OpenVPN behind it — the hazard the 409 on `/api/stop-all` exists to prevent.
+  Only the disabled button stands in the way.
+- **`VPN_CLIENT_HOME` splits the CLI from its kill switch.** Only
+  `startvpn.sh:32` reads it; `ufw_killswitch.sh:33` and the web app hardcode
+  `/etc/openvpn/client/`. Changed, OpenVPN dials one `.ovpn` while the
+  firewall whitelists another's server (or finds none). Same for
+  `VPN_LOG_FILE`. Either honour both everywhere or drop the keys.
+- **`QBT_STOP_GRACE` can be shortened from the config file.** The bash scripts
+  source `vpn_config.conf` before `QBT_STOP_GRACE="${QBT_STOP_GRACE:-30}"`, so
+  a value there overrides the 30s that protects `qBittorrent.conf`. Clamp it
+  to a 30s minimum.
+- **The tunnel-bind socket check keeps the client on "unknown".** When
+  `verify_tunnel_bind()` is still `"unknown"` at the end of `QBT_BIND_CONFIRM`
+  the client is kept with a WARNING (`webapp/monitor.py:861-863`); with no
+  `Session\Port` in the live file it is always `"unknown"`. Decide whether
+  that should stop the client like `"unbound"` does.
+
+**Organizer**
+
+- **An interrupted move leaves a truncated destination that blocks the
+  retry.** `move_file()` writes straight to `dst`; if the process dies
+  mid-copy nothing removes it, and the next attempt reports "Destination exists
+  with different size" (`webapp/organizer.py:217-220`) until it is deleted by
+  hand. Copy to a temp name in the destination folder and `os.replace`.
+
+**Small**
+
+- `start_web.sh:172` checks the venv for `flask` and `requests` but not
+  `python-dotenv`, which `webapp/app.py:12` imports unconditionally.
+- Stale code comments: `webapp/monitor.py:448` (monitor "refuses to start"),
+  `:456` ("UFW rules this app applies are IPv4-only" — `ufw_base.sh` forces
+  `IPV6=yes`), `:1769` (the urgent-path log line above),
+  `webapp/organizer.py:276` ("the web UI asks for confirmation" — it does not),
+  the `_load_jobs()` docstring in `webapp/app.py` ("skipped as duplicates" —
+  finished files are gone from the source), and `startvpn.sh:270-275`
+  (Ctrl+C reaching `checkip.sh`).
 
 ---
 
@@ -73,12 +134,17 @@ These were left for a later pass.
   failure paths. An orphaned daemon that connects late makes the *next* run's
   `capture_home_ip` record the VPN exit IP as the home IP.
 - **After a confirmed-inactive kill-switch trip the monitor never re-applies
-  it**, leaving UFW open, while this file says the monitor "exits with the kill
-  switch still active". Decide whether the urgent path should call
-  `setup_killswitch()` after the kill.
+  it**, leaving UFW open, while `CLAUDE.md` said the monitor "exits with the
+  kill switch still active" (the docs now describe the gap; the dashboard log
+  line "kill switch remains active", `webapp/monitor.py:1769`, still says
+  otherwise). Decide whether the urgent path should call `setup_killswitch()`
+  after the kill.
 - **`stop_vpn()` ignores whether restore worked.** `teardown_killswitch()`
-  returns nothing, so a failed `ufw_base.sh` still logs "Stop All complete —
-  kill switch, IPv6 and DNS restored".
+  returns nothing, and `restore_ipv6()`/`restore_dns()` are unchecked too, so
+  a failed `ufw_base.sh` still logs "Stop All complete — qBittorrent, monitor
+  and OpenVPN stopped; kill switch, IPv6 and DNS restored." Since 2026-11-11
+  the same `True` feeds `_reset_after_failed_start()`, which then logs "Reset
+  complete" and lets `_start_with_retries()` treat the reset as confirmed.
 - **`ufw_killswitch.sh` whitelists an IPv6 address** when the VPN host has an
   AAAA record (`getent hosts` returns it first). Fails closed — OpenVPN dials
   IPv4 and is blocked — but misdiagnosed. Use `getent ahostsv4`.
@@ -92,7 +158,6 @@ These were left for a later pass.
   IPv4 check `/api/configure` does; a hostname never equals the exit IP, so
   every leak check passes.
 
-
 **qBittorrent config**
 
 - **`qbt_config.py` sets `WebUI\LocalHostAuth=false` on every start.** Any
@@ -105,7 +170,8 @@ These were left for a later pass.
   peers were blocked. Not a leak. Either own the port in `qbt_config.py` or
   have `ufw_base.sh` read it from the config.
 - **`qbt_config.py` prints "bound to tun0" even when the write failed**, and
-  both callers log it as applied.
+  the web path logs it as applied (`apply_qbittorrent_config()` ignores the
+  exit status). `checkip.sh` checks the status and warns.
 - **`--max-active` accepts 0 or negatives.**
 
 **Organizer**
@@ -218,21 +284,13 @@ branch stays testable. Nothing here is a leak on its own.
 - **`PID_DIR` defaults to `/tmp/vpn_pids`**, a predictable path another local
   user can pre-create.
 
-**Path drift (add to the list below)**
-
-- **The CLI path never verifies the tunnel bind.** `checkip.sh` calls
-  `qbt_config.py` only. qBittorrent 5.1.0 honours the file's bind keys, so the
-  client is bound, but nothing reads the bind back the way
-  `apply_tunnel_bind()`/`verify_tunnel_bind()` do on the web path — an older
-  client or a downgrade would go unnoticed (on 4.2.5 the kill switch was the
-  sole layer).
-
 **Infrastructure**
 
 - **CI (`.github/workflows/ci.yml`)**: no `permissions:` block, so
   `GITHUB_TOKEN` gets the repo default; actions pinned to floating tags
-  (`@v7`) rather than SHAs; `pip install` unpinned; `organize.py` and
-  `qbt_config.py` are tracked Python but absent from the flake8 file list.
+  (`@v7`) rather than SHAs; `pip install` unpinned; `organize.py`,
+  `qbt_config.py` and `webapp/torrent_cleanup.py` are tracked Python but
+  absent from the flake8 file list.
 - **Repo files are group-writable** (umask 002). Combined with a `NOPASSWD`
   sudoers entry for `ufw_killswitch.sh`, any member of group `pi` could replace
   it. `chmod -R g-w` on the shell scripts closes it.
@@ -254,7 +312,10 @@ CVEs no longer held. Fixed by raising floors in `webapp/requirements.txt`:
   endpoint. The bash path uses Debian's store, which lacks that root.
 - urllib3 2.7.0 → 2.8.0 (GHSA-vxq7-64xx-v4gw, GHSA-gh4c-6fx4-qh6g,
   GHSA-8988-9cw3-xx77). The first two are reachable through the streamed
-  `.ovpn` fetch; the proxy one is not, since every call disables proxies.
+  `.ovpn` fetch; the proxy one is not reachable *there*, since that fetch
+  disables proxies. (Corrected 2026-12-04: not every call does —
+  `detect_external_ip()` and the local WebUI session honour proxy variables;
+  see the 2026-12-04 section.)
   2.8.0 needs Python 3.10, which is why the project minimum moved from 3.9
   (end-of-life) to 3.10 and CI from 3.9 to 3.13.
 - Werkzeug 3.1.8 → 3.1.9 (GHSA-g6x2-hccm-hh4m). Windows-only; taken for free.
@@ -306,9 +367,10 @@ port. Bounding it to a configured root would cost little.
 
 ## Open — `checkip.sh` gaps
 
-These all live in the shell monitor. The web monitor has the equivalent fixes;
-`checkip.sh` was left alone because it is the flow `startvpn.sh` drives and you
-asked not to change `startvpn.sh`.
+These all live in the shell monitor. The web monitor has the equivalent fixes.
+(The original reason for leaving `checkip.sh` alone — you had asked not to
+change `startvpn.sh` — no longer applies; both have been edited many times
+since.)
 
 - **`checkip.sh:62-77` checks the kill switch only at startup.** A UFW reset
   from another terminal goes unnoticed while it carries on reporting healthy.
@@ -332,10 +394,11 @@ asked not to change `startvpn.sh`.
   `SETUP_KILLSWITCH=false` and its comment about an "iptables-based killswitch"
   are worse than dead — they describe the opposite of current behaviour. Delete
   them from the file.
-- **`BACKUP_DIR` is honoured inconsistently.** `vpn_config.conf` sets
-  `$HOME/.vpn_backups`; `stopvpn.sh:27` defaults to `/tmp/vpn_backups` if unset;
-  `webapp/monitor.py:95` and `stop_web.sh:29` hardcode `~/.vpn_backups` and
-  ignore the config entirely. Pick one source of truth.
+- **`BACKUP_DIR` is honoured inconsistently.** `vpn_config.conf.example` sets
+  `$HOME/.vpn_backups`; `stopvpn.sh:27` defaults to `/tmp/vpn_backups` if
+  unset, and only ever `mkdir`s it; `webapp/monitor.py:95`, `stop_web.sh:29`
+  and `remove_killswitch.sh:35` hardcode `~/.vpn_backups` and ignore the
+  config entirely. The key is effectively inert. Pick one source of truth.
 - **`qBittorrent.conf` tracked in the repo root** is a seed config, which reads
   as confusing. Move it to `examples/` or document it in place. It is now only
   used on a first run, when no `~/.config/qBittorrent/qBittorrent.conf` exists;
@@ -354,7 +417,9 @@ Built 2026-11-11, hardware-tested and merged 2026-11-16. Described in
 `ENHANCEMENTS.md` and `CLAUDE.md`. Settled: **remove at once (no seeding)**
 and **no exemptions**.
 
-## Path drift (item 10, partly closed)
+---
+
+## Path drift (partly closed)
 
 Closed: stop paths now match, IPv4 validation now matches, all three config
 selections now take the newest `.ovpn` by mtime, and the whole qBittorrent
@@ -369,6 +434,14 @@ Still differing:
 - The web path fail-stops OpenVPN too; `checkip.sh` leaves it running.
 - The web path auto-removes finished torrents (`QBT_AUTO_REMOVE`); the CLI
   path has no equivalent.
+- **The CLI path never verifies the tunnel bind.** `checkip.sh` calls
+  `qbt_config.py` only. qBittorrent 5.1.0 honours the file's bind keys, so the
+  client is bound, but nothing reads the bind back the way
+  `apply_tunnel_bind()`/`verify_tunnel_bind()` do on the web path — an older
+  client or a downgrade would go unnoticed (on 4.2.5 the kill switch was the
+  sole layer).
+- The web leak check honours `HTTPS_PROXY`; `vpn_active.py` does not (see the
+  2026-12-04 section).
 
 ---
 
@@ -386,6 +459,8 @@ Still differing:
 ---
 
 ## Resolved
+
+Kept for context on why the code looks the way it does.
 
 ### OpenVPN launch hardening (2026-11-18, passed on hardware the same night)
 
@@ -431,8 +506,6 @@ Still differing:
 - **`vpn_starting` was set inside the start thread**, so two quick Start VPN
   clicks could both pass the ordering gate. It is set before the thread starts.
 
-Kept for context on why the code looks the way it does.
-
 ### From the 2026-09-23 full review
 
 - **Applying the kill switch disabled UFW under a live client.**
@@ -461,8 +534,9 @@ Kept for context on why the code looks the way it does.
   file's folder and cleanup skipped it. The release folder is now recorded at
   rename time and cleaned. Found on hardware, 2026-09-23.
 - **`vpn_active.py` honoured `HTTPS_PROXY`**, so the leak check could measure a
-  proxy's exit IP. The earlier `raise_for_status`/IPv4 fixes also gained the
-  regression tests they lacked.
+  proxy's exit IP. (CLI only: the web monitor's `detect_external_ip()` never got
+  the fix — reopened in the 2026-12-04 section.) The earlier
+  `raise_for_status`/IPv4 fixes also gained the regression tests they lacked.
 - **Config values with a trailing `# comment`** were read with the comment
   included (the README's own example produced a junk save path). Readers now
   share `qbt_config.parse_shell_value()`.
@@ -510,14 +584,16 @@ Kept for context on why the code looks the way it does.
   `startvpn.sh`'s `cleanup_on_error` ran `ufw_base.sh` within ~2s while
   `checkip.sh` was inside its 30s qBittorrent grace window — up to 31s of a live
   client on the ISP link. It now waits for the client to exit, and leaves the
-  kill switch up if it survives SIGKILL.
+  kill switch up if it survives SIGKILL. (Premise corrected 2026-09-23, under
+  "`checkip.sh` gaps": `checkip.sh` runs with SIGINT ignored, so the race only
+  arises from a client left over from an earlier session. The wait stays.)
 - **`stop_web.sh` and `remove_killswitch.sh` printed "Stopped." unconditionally**
   after SIGKILL and continued into the firewall step. Both now re-check and halt.
 - **`_openvpn_start()` tore down the kill switch with no qBittorrent check** on
   both failure paths, unlike `attempt_reconnect()`. A fail-stop halted at step 1
   leaves the client alive; a failed Start VPN then relaxed UFW underneath it.
   Now gated by `_revert_killswitch_after_failed_start()` — since replaced by
-  `_reset_after_failed_start()`; see the 2026-11-11 entry below.
+  `_reset_after_failed_start()`; see the 2026-11-11 entry above.
 - **A race could skip the entire fail-stop teardown.** The teardown keyed off
   `not self._stop_event.is_set()`, so a `stop()` landing between a `break` and
   that test made it vanish — including the urgent path, where UFW is confirmed
@@ -589,10 +665,12 @@ Kept for context on why the code looks the way it does.
   while `startvpn.sh` and `monitor.py` both picked the newest by mtime. With
   more than one config present the firewall whitelisted one server's endpoint
   while OpenVPN dialled another. Now `ls -t`.
-- **`vpn_status.sh`** — deleted. Nothing called it, and it grepped
-  `iptables -L OUTPUT`, which never matches under UFW.
-- **Torrent port mismatch** — `qBittorrent.conf` now uses `19806`, matching
-  `ufw_base.sh`.
+- **`vpn_status.sh`** — deleted. Nothing called it, and it grepped the
+  kernel's plain `OUTPUT` chain, which never matches under UFW.
+- **Torrent port mismatch** — the repo's seed `qBittorrent.conf` now uses
+  `19806`, matching `ufw_base.sh`. Only the seed: it is copied in on a first
+  run only, and `qbt_config.py` does not own the port, so a live client can
+  still drift (open item under "qBittorrent config" above).
 - **LAN hardcoded to `10.0.0.0/24`** — now all of RFC1918, overridable via
   `LAN_CIDRS`.
 - **`_fetch_pinned` honoured `HTTPS_PROXY`**, and a proxy resolves the hostname

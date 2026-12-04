@@ -12,9 +12,10 @@ There are two front ends over the same machinery:
 ## How it protects you
 
 - **UFW kill switch** — outgoing traffic defaults to `deny`; only the tunnel,
-  the VPN server's endpoint, and your LAN are allowed out. Applied *before*
-  OpenVPN starts and left up if anything fails, so a drop is a blackout rather
-  than a leak.
+  the VPN server's endpoint, your LAN, and DNS (port 53 to any host on
+  `eth0`/`wlan0`) are allowed out. Applied *before* OpenVPN starts and left up
+  when the monitor trips, so a drop is a blackout rather than a leak. A start
+  that fails is reset to the base firewall on purpose, with nothing running.
 - **DNS leak prevention** — `/etc/resolv.conf` is replaced with Cloudflare
   resolvers and locked with `chattr +i` (web path).
 - **IPv6 leak prevention** — IPv6 is disabled at the kernel level before
@@ -31,9 +32,16 @@ Neither monitor reconnects on its own. On VPN process death, `tun0` going away,
 the default route leaving the tunnel, a new global IPv6 address, an exit IP
 matching your home IP, or three consecutive failed IP lookups, the monitor
 **stops qBittorrent and exits with the kill switch still active**. The web
-monitor also stops OpenVPN, and additionally trips on a kill switch confirmed
-off or three kill-switch checks in a row that UFW did not answer. You are offline until you intervene — deliberately,
-because a silent reconnect loop is exactly when leaks happen.
+monitor also stops OpenVPN, and additionally trips on three fast checks in a
+row whose command did not answer, a kill switch confirmed off, or three
+kill-switch checks in a row that UFW did not answer. You are offline until you
+intervene — deliberately, because a silent reconnect loop is exactly when
+leaks happen.
+
+One exception: when the trigger is the kill switch **confirmed off**, UFW is
+already open and the monitor does not turn it back on — it kills qBittorrent
+at once and stops OpenVPN. Re-apply the kill switch (Start VPN does) before
+torrenting again. See `TODO.md`.
 
 The web UI has a **Force Reconnect** button for a manual retry. There is no
 `MAX_RECONNECT_ATTEMPTS` setting; retries at *startup* are governed by
@@ -45,11 +53,12 @@ The web UI has a **Force Reconnect** button for a manual retry. There is no
 git clone https://github.com/StewartRogers/VPN.git
 cd VPN
 chmod +x *.sh
+./setup_venv.sh     # once — Python dependencies into ./.venv
 ./startvpn.sh
 ```
 
-Follow the prompts to install dependencies and select or download a `.ovpn`
-config. See [INSTALL.md](INSTALL.md) for the full walkthrough.
+Follow the prompts to install the system packages and select or download a
+`.ovpn` config. See [INSTALL.md](INSTALL.md) for the full walkthrough.
 
 ### CLI usage
 
@@ -122,6 +131,11 @@ VPN_API_TOKEN=<token> ./start_web.sh
 Each step is a separate, deliberate click. Starting the VPN does **not** start
 anything else.
 
+First, the **Configuration** panel needs your home IP; every step is refused
+until it is saved. On page load the dashboard detects and saves it for you,
+except when OpenVPN is already running (detection would return the VPN's IP) —
+then enter your ISP IP by hand and click **Save & Apply**.
+
 1. **Step 1 — VPN Config** — download a `.ovpn` by URL, or upload one
 2. **Step 2 — VPN** — apply the kill switch and bring up the tunnel
 3. **Step 3 — Monitor** — start the leak monitor
@@ -135,10 +149,13 @@ qBittorrent, monitor, OpenVPN, then the kill switch — and each process is
 confirmed stopped before the next step; if qBittorrent will not die, the kill
 switch stays up rather than opening the ISP link under a live client.
 
-`/organizer` is a separate tab for renaming and moving downloaded video files.
+`/organizer` is a separate tab for renaming and moving downloaded video files,
+and then deleting the source folders they came from — whole folders, with no
+confirmation prompt. See "File organizer" in `CLAUDE.md`.
 
-Stop the web app with `bash stop_web.sh`, which performs the same ordered
-teardown as `stopvpn.sh` (torrents → OpenVPN → app → DNS/IPv6 → UFW last).
+Stop the web app with `bash stop_web.sh`: torrents → OpenVPN → app → DNS/IPv6
+→ UFW last. Unlike `stopvpn.sh`, it also restores DNS and IPv6, which only the
+web path changes.
 
 ## Files
 
@@ -159,16 +176,17 @@ teardown as `stopvpn.sh` (torrents → OpenVPN → app → DNS/IPv6 → UFW last
 | `py_env.sh` | Sourced by the shell scripts to pick the Python interpreter |
 | `vpn_config.conf.example` | Template for optional settings — copy to `vpn_config.conf` (gitignored) or `~/.vpn_config.conf` to use |
 
-The firewall is **UFW exclusively** — `ufw_base.sh` and `ufw_killswitch.sh` are
-the only things that touch it. There are no `iptables` calls in this project.
+The firewall is **UFW exclusively** — `ufw_base.sh` and `ufw_killswitch.sh`
+apply it, and `remove_killswitch.sh --disable` (or its fallback) can switch UFW
+off. There are no `iptables` calls in this project.
 
 ## Configuration
 
 Copy `vpn_config.conf.example` to `vpn_config.conf` (or `~/.vpn_config.conf`)
 and edit the values you want to change; `vpn_config.conf` is gitignored so
 local edits never show up as diffs. `~/.vpn_config.conf` takes precedence over
-`./vpn_config.conf`. Every key below is read by something; anything else in
-the file is inert.
+`./vpn_config.conf`. Every key below is read by something, with the limits
+noted; anything else in the file is inert.
 
 ```bash
 FAST_CHECK_INTERVAL=2        # CLI monitor: seconds between process/interface/route checks
@@ -176,17 +194,22 @@ IP_CHECK_INTERVAL=10         # CLI monitor: seconds between external-IP leak che
 MAX_STARTUP_ATTEMPTS=3       # connection attempts before giving up (both paths)
 MAX_SESSIONS=20              # session logs kept in LOG_DIR
 
+# Read by startvpn.sh only. Leave these at their defaults: ufw_killswitch.sh
+# and the web app always use /etc/openvpn/client/ and /var/log/openvpn.log, so
+# changing them splits the CLI from its own kill switch (see TODO.md).
 VPN_CLIENT_HOME="/etc/openvpn/client/"
 VPN_LOG_FILE="/var/log/openvpn.log"
 PID_DIR="/tmp/vpn_pids"
 LOG_DIR="$SCRIPT_DIR/vpn_logs"
-BACKUP_DIR="$HOME/.vpn_backups"
+BACKUP_DIR="$HOME/.vpn_backups"  # only created by stopvpn.sh; the DNS backup
+                                 # always lives in ~/.vpn_backups
 
 QBT_SAVE_PATH="/mnt/hdddisk/"   # blank = qBittorrent's own default
 QBT_MAX_ACTIVE_DOWNLOADS=5      # torrents downloading at once; unset = leave
                                 # qBittorrent's own queue settings alone
 QBT_AUTO_REMOVE=false           # web app: remove finished torrents from
-                                # qBittorrent (files always kept, no seeding)
+                                # qBittorrent (files always kept; seeding
+                                # stops at the next check)
 QBT_AUTO_REMOVE_INTERVAL=30     # seconds between checks, minimum 5
 
 # Web app: qBittorrent WebUI login, used only if the passwordless localhost
@@ -201,14 +224,15 @@ QBT_AUTO_REMOVE_INTERVAL=30     # seconds between checks, minimum 5
 
 The two interval keys are read only by the CLI monitor (`checkip.sh`). The web
 monitor ignores them and takes its intervals from the **Fast Interval (s)** and
-**IP Check (s)** boxes in the dashboard's Configure step (defaults 2 and 10).
+**IP Check (s)** boxes in the dashboard's **Configuration** panel (defaults 2
+and 10).
 
 ## Logs
 
 | Path | Contents |
 | --- | --- |
 | `vpn_logs/session_<timestamp>.log` | One `checkip.sh` run; `vpn_logs/latest.log` symlinks the newest |
-| `vpn_logs/vpn.log` | `startvpn.sh` / `stopvpn.sh` events, rotated to `vpn.log.1` |
+| `vpn_logs/vpn.log` | `startvpn.sh` / `stopvpn.sh` events; past 10 MB it is gzipped to `vpn.log.1.gz` |
 | `/var/log/openvpn.log` | OpenVPN daemon |
 | `qbit.log` | qBittorrent stdout |
 
@@ -218,12 +242,15 @@ The web app keeps its log in memory and streams it to the browser.
 
 Debian/Ubuntu (developed on Raspberry Pi OS), `openvpn`, `qbittorrent-nox`,
 `ufw`, `python3` (3.10+) and `python3-venv`, plus `curl`, `pgrep`, `ip`, and
-`ss`. Python dependencies (`requests`, `flask`) install into a project venv via
-`./setup_venv.sh` — nothing is installed system-wide. The web app needs
+`ss`. Python dependencies (`requests`, `flask`, `python-dotenv`, plus `pytest`
+and `pip-audit`) install into a project venv via `./setup_venv.sh` — nothing is
+installed system-wide. The web app needs
 passwordless sudo for several operations — see [INSTALL.md](INSTALL.md).
 
 The shell scripts use `./.venv` when it exists and fall back to the system
-`python3` when it does not, so an existing checkout keeps working unchanged.
+`python3` when it does not. The fallback works only if that `python3` has
+`requests` (Debian's `python3-requests`); without it the CLI cannot capture
+your home IP and stops with "Home IP not captured". Run `./setup_venv.sh`.
 
 ## Tests
 
